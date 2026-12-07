@@ -1,0 +1,828 @@
+// BeamSlice — Phase 0, step 0.6: first 3-slice baseline simulation.
+//
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// This program is derived from contrib/nr/examples/cttc-nr-demo.cc (5G-LENA),
+// which is the reference example that is known to compile against this exact
+// nr version. The 5G-LENA API calls below are reused from that example on
+// purpose — do not "guess" the API from memory, it changes between releases.
+//
+// What this baseline does (see docs/scenario.md, sections 2 and 3):
+//   * One gNB on the side of a ~200 m urban street (3GPP UMi Street Canyon).
+//   * 28 GHz (FR2), 100 MHz, ONE bandwidth part, numerology mu = 3.
+//   * gNB antenna 8x8, UE antenna 1x2, ideal CellScan beamforming.
+//   * OFDMA Proportional-Fair scheduler, NO per-slice resource quotas yet
+//     (that is phase 2). All UEs share the same BWP and the default bearer.
+//   * Three "slices" (here: just three traffic groups), each with its own SLA:
+//       - URLLC : 6 delivery robots, 200 B every 2 ms, DOWNLINK.
+//       - eMBB  : 10 pedestrians, ~25 Mb/s each, DOWNLINK.
+//       - mMTC  : 30 static sensors, 100 B every 100 ms, UPLINK.
+//   * Per-packet one-way delay is measured with the SeqTsSizeHeader carried by
+//     ns-3 OnOff/PacketSink applications (the header stores the send timestamp).
+//   * Every 100 ms we dump, per slice, a row of KPIs + an SLA-violation flag
+//     to a CSV, and at the end we print a per-slice summary.
+//
+// The comments are intentionally verbose: this repo is also a way to learn
+// 5G-LENA.
+
+/*
+ * ---------------------------------------------------------------------------
+ * Includes. In ns-3 you usually pull in a whole module with "<name>-module.h".
+ * ---------------------------------------------------------------------------
+ */
+#include "ns3/antenna-module.h"      // antenna array models
+#include "ns3/applications-module.h" // OnOff / PacketSink + SeqTsSizeHeader
+#include "ns3/core-module.h"         // CommandLine, Simulator, RNG, logging
+#include "ns3/internet-module.h"     // IP stack + static routing (for uplink)
+#include "ns3/mobility-module.h"     // positions and mobility models
+#include "ns3/nr-module.h"           // all of 5G-LENA (nr) lives here
+#include "ns3/point-to-point-module.h"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <set>
+#include <string>
+#include <sys/stat.h> // mkdir, to create --outDir if it is missing
+#include <sys/types.h>
+#include <vector>
+
+using namespace ns3;
+
+NS_LOG_COMPONENT_DEFINE("BeamSliceBaseline");
+
+// ===========================================================================
+// 1. SLICE BOOKKEEPING AND MEASUREMENT STATE
+// ===========================================================================
+//
+// We keep the measurement machinery in a few plain structs and free functions.
+// 5G-LENA does not measure "per slice" for us here (there are no slice quotas
+// yet), so we attribute every packet to a slice ourselves, through the trace
+// callbacks connected to each application.
+
+// The three slices / traffic groups.
+enum SliceId
+{
+    URLLC = 0,
+    EMBB = 1,
+    MMTC = 2,
+    N_SLICES = 3
+};
+
+static const char* kSliceName[N_SLICES] = {"URLLC", "eMBB", "mMTC"};
+
+// Per-UE accumulators. We keep one of these per *application endpoint* (one per
+// UE per slice). Trace callbacks write into it; the periodic window dump reads
+// and then resets the "window" fields.
+struct UeAcc
+{
+    SliceId slice = URLLC;
+    uint32_t idInSlice = 0; // UE index within its slice (0..N-1), for logging
+
+    // --- current 100 ms window ---
+    uint64_t rxBytesWin = 0;        // application bytes received this window
+    uint64_t rxPktsWin = 0;         // packets received this window
+    uint64_t txPktsWin = 0;         // packets SENT this window (for loss)
+    std::vector<double> delaysWin;  // per-packet one-way delays (ms), this window
+
+    // --- whole simulation (for the final summary) ---
+    uint64_t rxBytesTot = 0;
+    uint64_t rxPktsTot = 0;
+    uint64_t txPktsTot = 0;
+};
+
+// All per-UE accumulators, grouped by slice. Pointers into these vectors are
+// bound into the trace callbacks, so the vectors must not reallocate after the
+// callbacks are connected -> we reserve() them up front.
+static std::vector<UeAcc> g_ue[N_SLICES];
+
+// Per-slice history over the whole run, filled once per window, used for the
+// final summary and for the SLA-violation RATE.
+struct SliceHistory
+{
+    std::vector<double> winThroughputMbps; // one entry per window
+    std::vector<double> allDelaysMs;        // every packet delay over the run
+    uint64_t txTot = 0;
+    uint64_t rxTot = 0;
+    uint32_t windows = 0;
+    uint32_t violations = 0; // number of windows whose SLA was violated
+};
+
+static SliceHistory g_hist[N_SLICES];
+
+// SLA thresholds (from docs/scenario.md, section 3). Exposed so the plot script
+// and the CSV reader can use the same numbers.
+struct Sla
+{
+    // URLLC
+    double urllcP99DelayMs = 5.0;
+    double urllcLossPct = 0.1;
+    // eMBB
+    double embbPerUeMbps = 20.0;
+    // mMTC
+    double mmtcDeliveryPct = 99.0;   // => loss <= 1 %
+    double mmtcDelayMs = 100.0;      // delivered within 100 ms (checked on p99)
+};
+
+static Sla g_sla;
+
+// The CSV output stream (one row per window per slice).
+static std::ofstream g_csv;
+static Time g_window = MilliSeconds(100); // KPI reporting window
+static Time g_appStart;                   // when traffic starts
+static Time g_simStop;                    // when the simulation stops
+
+// --- small helper: percentile of a vector (p in [0,1]) ---
+static double
+Percentile(std::vector<double> v, double p)
+{
+    if (v.empty())
+    {
+        return 0.0;
+    }
+    std::sort(v.begin(), v.end());
+    // "nearest rank" style index, clamped to valid range.
+    size_t idx = static_cast<size_t>(std::ceil(p * v.size()));
+    if (idx > 0)
+    {
+        idx -= 1;
+    }
+    if (idx >= v.size())
+    {
+        idx = v.size() - 1;
+    }
+    return v[idx];
+}
+
+static double
+Mean(const std::vector<double>& v)
+{
+    if (v.empty())
+    {
+        return 0.0;
+    }
+    double s = 0.0;
+    for (double x : v)
+    {
+        s += x;
+    }
+    return s / v.size();
+}
+
+// ===========================================================================
+// 2. TRACE CALLBACKS
+// ===========================================================================
+//
+// These are connected to the applications below with MakeBoundCallback, so the
+// first argument (a UeAcc*) tells us which UE/slice the packet belongs to.
+//
+// The OnOff sender fires "TxWithSeqTsSize" when it creates a packet; the
+// PacketSink receiver fires "RxWithSeqTsSize" when it delivers one. Both use
+// the same callback signature (p, from, to, header). The SeqTsSizeHeader stores
+// the SEND time, so the one-way delay is simply Now() - header.GetTs().
+
+static void
+TxCallback(UeAcc* ue,
+           Ptr<const Packet> /*p*/,
+           const Address& /*from*/,
+           const Address& /*to*/,
+           const SeqTsSizeHeader& /*header*/)
+{
+    ue->txPktsWin++;
+    ue->txPktsTot++;
+}
+
+static void
+RxCallback(UeAcc* ue,
+           Ptr<const Packet> /*p*/,
+           const Address& /*from*/,
+           const Address& /*to*/,
+           const SeqTsSizeHeader& header)
+{
+    // One-way (application) delay from send to receive.
+    double delayMs = (Simulator::Now() - header.GetTs()).GetSeconds() * 1000.0;
+
+    ue->rxBytesWin += header.GetSize(); // GetSize() == full intended packet size
+    ue->rxPktsWin++;
+    ue->delaysWin.push_back(delayMs);
+
+    ue->rxBytesTot += header.GetSize();
+    ue->rxPktsTot++;
+}
+
+// ===========================================================================
+// 3. PERIODIC KPI WINDOW DUMP
+// ===========================================================================
+//
+// Scheduled every 100 ms. For each slice it aggregates the per-UE window
+// accumulators into one CSV row, evaluates the slice SLA, then clears the
+// window state so the next window starts fresh.
+
+static void
+DumpWindow()
+{
+    double winSec = g_window.GetSeconds();
+    double tEnd = Simulator::Now().GetSeconds();
+    double tStart = tEnd - winSec;
+
+    for (int s = 0; s < N_SLICES; ++s)
+    {
+        // Aggregate this slice over its UEs.
+        uint64_t rxBytes = 0;
+        uint64_t rxPkts = 0;
+        uint64_t txPkts = 0;
+        uint32_t activeUes = 0;
+        std::vector<double> delays;
+        std::vector<double> perUeMbps; // per-UE throughput (for eMBB SLA)
+
+        for (UeAcc& ue : g_ue[s])
+        {
+            rxBytes += ue.rxBytesWin;
+            rxPkts += ue.rxPktsWin;
+            txPkts += ue.txPktsWin;
+            if (ue.rxPktsWin > 0)
+            {
+                activeUes++;
+            }
+            double ueMbps = (ue.rxBytesWin * 8.0) / winSec / 1e6;
+            perUeMbps.push_back(ueMbps);
+            delays.insert(delays.end(), ue.delaysWin.begin(), ue.delaysWin.end());
+        }
+
+        // KPIs.
+        double throughputMbps = (rxBytes * 8.0) / winSec / 1e6;
+        double meanDelayMs = Mean(delays);
+        double p99DelayMs = Percentile(delays, 0.99);
+        double lossPct = (txPkts > 0) ? (100.0 * (double)(txPkts - rxPkts) / (double)txPkts) : 0.0;
+        if (lossPct < 0.0)
+        {
+            // Can happen at window edges: a packet sent in the previous window
+            // is received in this one. Clamp to 0 so loss stays meaningful.
+            lossPct = 0.0;
+        }
+
+        // eMBB SLA detail: share of UEs meeting the per-UE throughput target.
+        double shareMeeting = 0.0; // fraction in [0,1]; only meaningful for eMBB
+        {
+            uint32_t meeting = 0;
+            uint32_t considered = 0;
+            for (double m : perUeMbps)
+            {
+                considered++;
+                if (m >= g_sla.embbPerUeMbps)
+                {
+                    meeting++;
+                }
+            }
+            if (considered > 0)
+            {
+                shareMeeting = (double)meeting / (double)considered;
+            }
+        }
+
+        // SLA evaluation per slice (per window).
+        bool violation = false;
+        if (s == URLLC)
+        {
+            violation = (p99DelayMs > g_sla.urllcP99DelayMs) || (lossPct > g_sla.urllcLossPct);
+        }
+        else if (s == EMBB)
+        {
+            // Violation if NOT all active UEs meet the per-UE throughput target.
+            violation = (shareMeeting < 1.0);
+        }
+        else // MMTC
+        {
+            double deliveryPct = 100.0 - lossPct;
+            violation = (deliveryPct < g_sla.mmtcDeliveryPct) || (p99DelayMs > g_sla.mmtcDelayMs);
+        }
+
+        // Only count windows where the slice actually had traffic, so an idle
+        // warm-up window does not look like a (false) violation.
+        bool hadTraffic = (txPkts > 0);
+        if (hadTraffic)
+        {
+            g_hist[s].windows++;
+            if (violation)
+            {
+                g_hist[s].violations++;
+            }
+        }
+
+        // Accumulate for the final summary.
+        g_hist[s].winThroughputMbps.push_back(throughputMbps);
+        g_hist[s].allDelaysMs.insert(g_hist[s].allDelaysMs.end(), delays.begin(), delays.end());
+        g_hist[s].txTot += txPkts;
+        g_hist[s].rxTot += rxPkts;
+
+        // Write one CSV row. shareMeeting is only meaningful for eMBB; we still
+        // write it for all slices (it is the fraction of UEs at/above 20 Mb/s).
+        g_csv << tStart << "," << tEnd << "," << kSliceName[s] << "," << activeUes << ","
+              << throughputMbps << "," << meanDelayMs << "," << p99DelayMs << "," << lossPct << ","
+              << shareMeeting << "," << (violation ? 1 : 0) << "," << (hadTraffic ? 1 : 0) << "\n";
+
+        // Reset the window accumulators for every UE of this slice.
+        for (UeAcc& ue : g_ue[s])
+        {
+            ue.rxBytesWin = 0;
+            ue.rxPktsWin = 0;
+            ue.txPktsWin = 0;
+            ue.delaysWin.clear();
+        }
+    }
+    g_csv.flush();
+
+    // Re-arm for the next window, unless we are at/after the stop time.
+    if (Simulator::Now() + g_window <= g_simStop)
+    {
+        Simulator::Schedule(g_window, &DumpWindow);
+    }
+}
+
+// ===========================================================================
+// 4. MAIN
+// ===========================================================================
+int
+main(int argc, char* argv[])
+{
+    // -----------------------------------------------------------------------
+    // 4.1 Command-line parameters. Defaults == the spec (docs/scenario.md).
+    //     Every UE count and traffic parameter is overridable from the CLI.
+    // -----------------------------------------------------------------------
+
+    // --- radio / scenario ---
+    double centralFrequency = 28e9;  // 28 GHz, FR2
+    double bandwidth = 100e6;        // 100 MHz
+    uint16_t numerology = 3;         // mu = 3 -> slot 0.125 ms
+    double totalTxPower = 40.0;      // gNB total Tx power [dBm] over the BWP
+    double streetLength = 200.0;     // street length [m] (x axis)
+    double sidewalkY = 4.0;          // sidewalk offset from street centre [m]
+
+    // --- UE counts per slice ---
+    uint32_t nUrllc = 6;  // delivery robots
+    uint32_t nEmbb = 10;  // pedestrians
+    uint32_t nMmtc = 30;  // static sensors
+
+    // --- traffic: URLLC (downlink CBR) ---
+    uint32_t urllcPktBytes = 200;       // 200 B
+    double urllcPeriodMs = 2.0;         // every 2 ms  (~0.8 Mb/s per UE)
+
+    // --- traffic: eMBB (downlink CBR) ---
+    double embbRateMbps = 25.0;         // ~25 Mb/s per UE
+    uint32_t embbPktBytes = 1200;       // packet size for eMBB
+
+    // --- traffic: mMTC (uplink CBR) ---
+    uint32_t mmtcPktBytes = 100;        // 100 B
+    double mmtcPeriodMs = 100.0;        // every 100 ms
+
+    // --- simulation control ---
+    Time simTime = MilliSeconds(10000); // 10 s for now
+    Time appStart = MilliSeconds(300);  // let attach/beamforming settle first
+    uint32_t rngRun = 1;                // RNG run number (= seed stream)
+    std::string outputDir = "./";       // where the CSV goes
+    std::string simTag = "baseline";    // tag appended to the CSV filename
+    bool logging = false;
+
+    CommandLine cmd(__FILE__);
+    cmd.AddValue("centralFrequency", "Carrier centre frequency [Hz]", centralFrequency);
+    cmd.AddValue("bandwidth", "System bandwidth [Hz]", bandwidth);
+    cmd.AddValue("numerology", "NR numerology (mu) of the single BWP", numerology);
+    cmd.AddValue("totalTxPower", "gNB total Tx power over the BWP [dBm]", totalTxPower);
+    cmd.AddValue("streetLength", "Street length along x [m]", streetLength);
+    cmd.AddValue("sidewalkY", "Sidewalk offset from street centre [m]", sidewalkY);
+    cmd.AddValue("nUrllc", "Number of URLLC UEs (robots)", nUrllc);
+    cmd.AddValue("nEmbb", "Number of eMBB UEs (pedestrians)", nEmbb);
+    cmd.AddValue("nMmtc", "Number of mMTC UEs (sensors)", nMmtc);
+    cmd.AddValue("urllcPktBytes", "URLLC packet size [B]", urllcPktBytes);
+    cmd.AddValue("urllcPeriodMs", "URLLC inter-packet time [ms]", urllcPeriodMs);
+    cmd.AddValue("embbRateMbps", "eMBB per-UE downlink rate [Mb/s]", embbRateMbps);
+    cmd.AddValue("embbPktBytes", "eMBB packet size [B]", embbPktBytes);
+    cmd.AddValue("mmtcPktBytes", "mMTC packet size [B]", mmtcPktBytes);
+    cmd.AddValue("mmtcPeriodMs", "mMTC inter-packet time [ms]", mmtcPeriodMs);
+    cmd.AddValue("simTime", "Total simulation time", simTime);
+    cmd.AddValue("appStart", "Time at which traffic starts", appStart);
+    cmd.AddValue("RngRun", "RNG run number (seed stream) for repeatable runs", rngRun);
+    cmd.AddValue("outDir", "Directory where the KPI CSV is written", outputDir);
+    cmd.AddValue("simTag", "Tag appended to the CSV filename", simTag);
+    cmd.AddValue("logging", "Enable a few ns-3 info logs", logging);
+    cmd.Parse(argc, argv);
+
+    // Make the run repeatable and seed-controlled (step 0.6 asks for --RngRun).
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(rngRun);
+
+    if (logging)
+    {
+        LogComponentEnable("BeamSliceBaseline", LOG_LEVEL_INFO);
+    }
+
+    g_appStart = appStart;
+    g_simStop = simTime;
+
+    NS_ABORT_MSG_IF(centralFrequency < 0.5e9 || centralFrequency > 100e9,
+                    "Carrier frequency out of the supported 0.5-100 GHz range.");
+
+    // Large RLC buffer so the buffer itself is not the bottleneck (as in the
+    // reference demo). Must be set through Config before the devices are built.
+    Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(999999999));
+
+    // -----------------------------------------------------------------------
+    // 4.2 Topology and mobility.
+    //     Street along the x axis, from x=0 to x=streetLength. The gNB sits on
+    //     the side of the street, 10 m high. UEs live near the street centre:
+    //       - robots & pedestrians walk (RandomWalk2d) on the sidewalks,
+    //       - sensors are static, lined up along both kerbs.
+    // -----------------------------------------------------------------------
+    NodeContainer gnbNode;
+    gnbNode.Create(1);
+
+    NodeContainer ueUrllc;
+    ueUrllc.Create(nUrllc);
+    NodeContainer ueEmbb;
+    ueEmbb.Create(nEmbb);
+    NodeContainer ueMmtc;
+    ueMmtc.Create(nMmtc);
+
+    // --- gNB position: side of the street, mid-way along it, 10 m high ---
+    MobilityHelper gnbMobility;
+    gnbMobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+    Ptr<ListPositionAllocator> gnbPos = CreateObject<ListPositionAllocator>();
+    gnbPos->Add(Vector(streetLength / 2.0, sidewalkY + 6.0, 10.0)); // offset to the kerb side
+    gnbMobility.SetPositionAllocator(gnbPos);
+    gnbMobility.Install(gnbNode);
+
+    // Helper to drop walking UEs onto the street with a RandomWalk2d model.
+    // They start at random x along the street, at +/- sidewalkY, 1.5 m high,
+    // and keep inside a rectangle covering the street.
+    auto installWalkers = [&](NodeContainer c, double vmin, double vmax) {
+        MobilityHelper mob;
+        Ptr<RandomRectanglePositionAllocator> alloc =
+            CreateObject<RandomRectanglePositionAllocator>();
+        std::ostringstream xStr;
+        xStr << "ns3::UniformRandomVariable[Min=0.0|Max=" << streetLength << "]";
+        Ptr<UniformRandomVariable> xRv = CreateObject<UniformRandomVariable>();
+        xRv->SetAttribute("Min", DoubleValue(0.0));
+        xRv->SetAttribute("Max", DoubleValue(streetLength));
+        // y is +sidewalkY or -sidewalkY (one of the two sidewalks).
+        Ptr<UniformRandomVariable> yRv = CreateObject<UniformRandomVariable>();
+        yRv->SetAttribute("Min", DoubleValue(-sidewalkY));
+        yRv->SetAttribute("Max", DoubleValue(sidewalkY));
+        alloc->SetX(xRv);
+        alloc->SetY(yRv);
+        alloc->SetZ(1.5);
+        mob.SetPositionAllocator(alloc);
+
+        std::ostringstream speed;
+        speed << "ns3::UniformRandomVariable[Min=" << vmin << "|Max=" << vmax << "]";
+        mob.SetMobilityModel(
+            "ns3::RandomWalk2dMobilityModel",
+            "Mode", StringValue("Time"),
+            "Time", TimeValue(Seconds(1.0)),
+            "Speed", StringValue(speed.str()),
+            "Bounds", RectangleValue(Rectangle(0.0, streetLength, -sidewalkY, sidewalkY)));
+        mob.Install(c);
+    };
+
+    installWalkers(ueUrllc, 1.0, 2.0); // robots: 1-2 m/s
+    installWalkers(ueEmbb, 1.2, 1.6);  // pedestrians: ~1.4 m/s
+
+    // --- mMTC sensors: static, evenly spaced along both kerbs ---
+    MobilityHelper sensorMobility;
+    sensorMobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+    Ptr<ListPositionAllocator> sensorPos = CreateObject<ListPositionAllocator>();
+    for (uint32_t i = 0; i < nMmtc; ++i)
+    {
+        double x = (nMmtc > 1) ? (streetLength * i / (nMmtc - 1)) : (streetLength / 2.0);
+        double y = (i % 2 == 0) ? sidewalkY : -sidewalkY; // alternate kerbs
+        sensorPos->Add(Vector(x, y, 1.5));
+    }
+    sensorMobility.SetPositionAllocator(sensorPos);
+    sensorMobility.Install(ueMmtc);
+
+    // -----------------------------------------------------------------------
+    // 4.3 NR helpers (same pattern as cttc-nr-demo.cc):
+    //       nrEpcHelper            -> the core network (EPC)
+    //       idealBeamformingHelper -> beamforming (here: ideal CellScan)
+    //       nrHelper               -> builds and wires the NR stack
+    //       channelHelper          -> the spectrum channel (UMi Street Canyon)
+    // -----------------------------------------------------------------------
+    Ptr<NrPointToPointEpcHelper> nrEpcHelper = CreateObject<NrPointToPointEpcHelper>();
+    Ptr<IdealBeamformingHelper> idealBeamformingHelper = CreateObject<IdealBeamformingHelper>();
+    Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+
+    nrHelper->SetBeamformingHelper(idealBeamformingHelper);
+    nrHelper->SetEpcHelper(nrEpcHelper);
+
+    // Scheduler: OFDMA Proportional Fair, as asked (no slice quotas yet).
+    nrHelper->SetSchedulerTypeId(NrMacSchedulerOfdmaPF::GetTypeId());
+
+    // --- Spectrum: ONE operational band, ONE CC, ONE BWP at 28 GHz/100 MHz ---
+    BandwidthPartInfoPtrVector allBwps;
+    CcBwpCreator ccBwpCreator;
+    const uint8_t numCcPerBand = 1;
+    CcBwpCreator::SimpleOperationBandConf bandConf(centralFrequency, bandwidth, numCcPerBand);
+    OperationBandInfo band = ccBwpCreator.CreateOperationBandContiguousCc(bandConf);
+
+    // --- Channel: 3GPP TR 38.901 UMi Street Canyon, ThreeGpp fading ---
+    // ConfigureFactories(scenario, condition, fading): "UMi" street canyon,
+    // "Default" LOS/NLOS condition model, "ThreeGpp" spectrum/fading.
+    Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+    channelHelper->ConfigureFactories("UMi", "Default", "ThreeGpp");
+    // Keep the channel condition static (no re-roll) and shadowing off, so runs
+    // are reproducible across seeds for this first baseline. These are the two
+    // knobs the reference demo exposes as well.
+    channelHelper->SetChannelConditionModelAttribute("UpdatePeriod", TimeValue(MilliSeconds(0)));
+    channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+    channelHelper->AssignChannelsToBands({band});
+    allBwps = CcBwpCreator::GetAllBwps({band});
+
+    Packet::EnableChecking();
+    Packet::EnablePrinting();
+
+    // --- Beamforming: ideal CellScan (oracle best-beam, instantaneous) ---
+    idealBeamformingHelper->SetAttribute("BeamformingMethod",
+                                         TypeIdValue(CellScanBeamforming::GetTypeId()));
+
+    // Core latency between the EPC and the remote host (keep it 0 for now).
+    nrEpcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+
+    // --- Antennas ---
+    // UE: 1x2 array of isotropic elements.
+    nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(1));
+    nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+    nrHelper->SetUeAntennaAttribute("AntennaElement",
+                                    PointerValue(CreateObject<IsotropicAntennaModel>()));
+    // gNB: 8x8 array of isotropic elements.
+    nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(8));
+    nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(8));
+    nrHelper->SetGnbAntennaAttribute("AntennaElement",
+                                     PointerValue(CreateObject<IsotropicAntennaModel>()));
+
+    // -----------------------------------------------------------------------
+    // 4.4 Install the NR stack on the devices.
+    //     With a single BWP, every UE and every bearer maps to BWP 0, so we do
+    //     not need the BwpManager routing or dedicated QoS flows yet.
+    // -----------------------------------------------------------------------
+    NetDeviceContainer gnbDev = nrHelper->InstallGnbDevice(gnbNode, allBwps);
+    NetDeviceContainer urllcDev = nrHelper->InstallUeDevice(ueUrllc, allBwps);
+    NetDeviceContainer embbDev = nrHelper->InstallUeDevice(ueEmbb, allBwps);
+    NetDeviceContainer mmtcDev = nrHelper->InstallUeDevice(ueMmtc, allBwps);
+
+    // Assign deterministic RNG streams to the radio objects (repeatable runs).
+    int64_t stream = 1;
+    stream += nrHelper->AssignStreams(gnbDev, stream);
+    stream += nrHelper->AssignStreams(urllcDev, stream);
+    stream += nrHelper->AssignStreams(embbDev, stream);
+    stream += nrHelper->AssignStreams(mmtcDev, stream);
+
+    // Per-node (per-BWP) configuration: numerology and Tx power on BWP 0.
+    // Single BWP => the whole Tx power budget goes to it.
+    double powerLin = std::pow(10, totalTxPower / 10.0);
+    NrHelper::GetGnbPhy(gnbDev.Get(0), 0)->SetAttribute("Numerology", UintegerValue(numerology));
+    NrHelper::GetGnbPhy(gnbDev.Get(0), 0)
+        ->SetAttribute("TxPower", DoubleValue(10 * std::log10(powerLin)));
+
+    // -----------------------------------------------------------------------
+    // 4.5 Internet stack, IP addresses, and attach.
+    // -----------------------------------------------------------------------
+    // A remote host behind the EPC that is the other end of all traffic.
+    auto [remoteHost, remoteHostAddr] =
+        nrEpcHelper->SetupRemoteHost("100Gb/s", 2500, Seconds(0.0));
+
+    InternetStackHelper internet;
+    internet.Install(ueUrllc);
+    internet.Install(ueEmbb);
+    internet.Install(ueMmtc);
+
+    Ipv4InterfaceContainer urllcIp = nrEpcHelper->AssignUeIpv4Address(urllcDev);
+    Ipv4InterfaceContainer embbIp = nrEpcHelper->AssignUeIpv4Address(embbDev);
+    Ipv4InterfaceContainer mmtcIp = nrEpcHelper->AssignUeIpv4Address(mmtcDev);
+
+    // For UPLINK traffic (mMTC) the UE must know how to reach the remote host:
+    // give every UE a default route via the EPC gateway.
+    Ipv4StaticRoutingHelper ipv4RoutingHelper;
+    auto setDefaultRoute = [&](NodeContainer c) {
+        for (uint32_t i = 0; i < c.GetN(); ++i)
+        {
+            Ptr<Ipv4StaticRouting> r =
+                ipv4RoutingHelper.GetStaticRouting(c.Get(i)->GetObject<Ipv4>());
+            r->SetDefaultRoute(nrEpcHelper->GetUeDefaultGatewayAddress(), 1);
+        }
+    };
+    setDefaultRoute(ueUrllc);
+    setDefaultRoute(ueEmbb);
+    setDefaultRoute(ueMmtc);
+
+    // Attach each UE to the (only) gNB.
+    nrHelper->AttachToClosestGnb(urllcDev, gnbDev);
+    nrHelper->AttachToClosestGnb(embbDev, gnbDev);
+    nrHelper->AttachToClosestGnb(mmtcDev, gnbDev);
+
+    // -----------------------------------------------------------------------
+    // 4.6 Traffic + measurement wiring.
+    //     We use OnOff (sender) + PacketSink (receiver) with
+    //     "EnableSeqTsSizeHeader" so every packet carries its send timestamp.
+    //     We attribute each packet to a UE/slice by binding a UeAcc* into the
+    //     Tx/Rx trace callbacks.
+    //
+    //     DL slices (URLLC, eMBB): OnOff on the remote host -> PacketSink on UE.
+    //     UL slice  (mMTC):        OnOff on the UE -> PacketSink on remote host.
+    //
+    //     To get per-UE attribution on the uplink too, each mMTC UE sends to a
+    //     distinct port on the remote host, with one PacketSink per port.
+    // -----------------------------------------------------------------------
+
+    // Reserve the per-UE accumulator vectors so pointers stay valid.
+    g_ue[URLLC].resize(nUrllc);
+    g_ue[EMBB].resize(nEmbb);
+    g_ue[MMTC].resize(nMmtc);
+
+    ApplicationContainer serverApps; // the PacketSinks
+    ApplicationContainer clientApps; // the OnOff senders
+
+    // CBR via OnOff: always "on" (OffTime = 0), constant DataRate and PacketSize
+    // => fixed inter-packet time = PacketSize*8 / DataRate.
+    const std::string kOnTime = "ns3::ConstantRandomVariable[Constant=1.0]";
+    const std::string kOffTime = "ns3::ConstantRandomVariable[Constant=0.0]";
+
+    // DataRate for a "pktBytes every periodMs" CBR stream.
+    auto rateFromPeriod = [](uint32_t pktBytes, double periodMs) {
+        return DataRate(static_cast<uint64_t>(pktBytes * 8.0 / (periodMs / 1000.0)));
+    };
+
+    // --- URLLC: downlink, pktBytes every periodMs ---
+    {
+        DataRate rate = rateFromPeriod(urllcPktBytes, urllcPeriodMs);
+        for (uint32_t i = 0; i < nUrllc; ++i)
+        {
+            g_ue[URLLC][i].slice = URLLC;
+            g_ue[URLLC][i].idInSlice = i;
+            uint16_t port = 10000 + i;
+
+            // Sink on the UE (receiver of downlink).
+            PacketSinkHelper sink("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), port));
+            sink.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            ApplicationContainer sinkApp = sink.Install(ueUrllc.Get(i));
+            sinkApp.Get(0)->TraceConnectWithoutContext(
+                "RxWithSeqTsSize", MakeBoundCallback(&RxCallback, &g_ue[URLLC][i]));
+            serverApps.Add(sinkApp);
+
+            // OnOff on the remote host, destined to this UE.
+            OnOffHelper onoff("ns3::UdpSocketFactory",
+                              InetSocketAddress(urllcIp.GetAddress(i), port));
+            onoff.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            onoff.SetAttribute("OnTime", StringValue(kOnTime));
+            onoff.SetAttribute("OffTime", StringValue(kOffTime));
+            onoff.SetAttribute("DataRate", DataRateValue(rate));
+            onoff.SetAttribute("PacketSize", UintegerValue(urllcPktBytes));
+            ApplicationContainer app = onoff.Install(remoteHost);
+            app.Get(0)->TraceConnectWithoutContext(
+                "TxWithSeqTsSize", MakeBoundCallback(&TxCallback, &g_ue[URLLC][i]));
+            clientApps.Add(app);
+        }
+    }
+
+    // --- eMBB: downlink, embbRateMbps per UE ---
+    {
+        DataRate rate(static_cast<uint64_t>(embbRateMbps * 1e6));
+        for (uint32_t i = 0; i < nEmbb; ++i)
+        {
+            g_ue[EMBB][i].slice = EMBB;
+            g_ue[EMBB][i].idInSlice = i;
+            uint16_t port = 20000 + i;
+
+            PacketSinkHelper sink("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), port));
+            sink.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            ApplicationContainer sinkApp = sink.Install(ueEmbb.Get(i));
+            sinkApp.Get(0)->TraceConnectWithoutContext(
+                "RxWithSeqTsSize", MakeBoundCallback(&RxCallback, &g_ue[EMBB][i]));
+            serverApps.Add(sinkApp);
+
+            OnOffHelper onoff("ns3::UdpSocketFactory",
+                              InetSocketAddress(embbIp.GetAddress(i), port));
+            onoff.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            onoff.SetAttribute("OnTime", StringValue(kOnTime));
+            onoff.SetAttribute("OffTime", StringValue(kOffTime));
+            onoff.SetAttribute("DataRate", DataRateValue(rate));
+            onoff.SetAttribute("PacketSize", UintegerValue(embbPktBytes));
+            ApplicationContainer app = onoff.Install(remoteHost);
+            app.Get(0)->TraceConnectWithoutContext(
+                "TxWithSeqTsSize", MakeBoundCallback(&TxCallback, &g_ue[EMBB][i]));
+            clientApps.Add(app);
+        }
+    }
+
+    // --- mMTC: uplink, pktBytes every periodMs, one port per UE ---
+    {
+        DataRate rate = rateFromPeriod(mmtcPktBytes, mmtcPeriodMs);
+        for (uint32_t i = 0; i < nMmtc; ++i)
+        {
+            g_ue[MMTC][i].slice = MMTC;
+            g_ue[MMTC][i].idInSlice = i;
+            uint16_t port = 30000 + i;
+
+            // Sink on the remote host (receiver of uplink), one port per UE.
+            PacketSinkHelper sink("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), port));
+            sink.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            ApplicationContainer sinkApp = sink.Install(remoteHost);
+            sinkApp.Get(0)->TraceConnectWithoutContext(
+                "RxWithSeqTsSize", MakeBoundCallback(&RxCallback, &g_ue[MMTC][i]));
+            serverApps.Add(sinkApp);
+
+            // OnOff on the UE, destined to the remote host.
+            OnOffHelper onoff("ns3::UdpSocketFactory",
+                              InetSocketAddress(remoteHostAddr, port));
+            onoff.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
+            onoff.SetAttribute("OnTime", StringValue(kOnTime));
+            onoff.SetAttribute("OffTime", StringValue(kOffTime));
+            onoff.SetAttribute("DataRate", DataRateValue(rate));
+            onoff.SetAttribute("PacketSize", UintegerValue(mmtcPktBytes));
+            ApplicationContainer app = onoff.Install(ueMmtc.Get(i));
+            app.Get(0)->TraceConnectWithoutContext(
+                "TxWithSeqTsSize", MakeBoundCallback(&TxCallback, &g_ue[MMTC][i]));
+            clientApps.Add(app);
+        }
+    }
+
+    serverApps.Start(Seconds(0.0)); // sinks listen from the start
+    clientApps.Start(appStart);
+    serverApps.Stop(simTime);
+    clientApps.Stop(simTime);
+
+    // -----------------------------------------------------------------------
+    // 4.7 Open the CSV and schedule the first KPI window dump.
+    // -----------------------------------------------------------------------
+    mkdir(outputDir.c_str(), 0755); // no-op if it already exists
+    std::string csvPath = outputDir + "/kpis_" + simTag + "_run" + std::to_string(rngRun) + ".csv";
+    g_csv.open(csvPath.c_str(), std::ofstream::out | std::ofstream::trunc);
+    if (!g_csv.is_open())
+    {
+        std::cerr << "Cannot open CSV file " << csvPath << std::endl;
+        return 1;
+    }
+    g_csv.setf(std::ios_base::fixed);
+    g_csv << "window_start_s,window_end_s,slice,active_ues,throughput_mbps,mean_delay_ms,"
+             "p99_delay_ms,loss_pct,ue_share_meeting_tput,sla_violation,had_traffic\n";
+
+    // First dump one window after traffic starts, then every window until stop.
+    Simulator::Schedule(appStart + g_window, &DumpWindow);
+
+    // -----------------------------------------------------------------------
+    // 4.8 Run.
+    // -----------------------------------------------------------------------
+    NS_LOG_INFO("Starting BeamSlice baseline: " << nUrllc << " URLLC, " << nEmbb << " eMBB, "
+                                                << nMmtc << " mMTC UEs");
+    Simulator::Stop(simTime);
+    Simulator::Run();
+    g_csv.close();
+
+    // -----------------------------------------------------------------------
+    // 4.9 Final per-slice summary (printed to stdout).
+    // -----------------------------------------------------------------------
+    std::cout << "\n================ BeamSlice baseline summary ================\n";
+    std::cout << "RngRun=" << rngRun << "  simTime=" << simTime.GetSeconds() << " s  window="
+              << g_window.GetMilliSeconds() << " ms\n";
+    std::cout << "SLAs: URLLC p99<=" << g_sla.urllcP99DelayMs << " ms & loss<=" << g_sla.urllcLossPct
+              << " % | eMBB per-UE>=" << g_sla.embbPerUeMbps
+              << " Mb/s | mMTC delivery>=" << g_sla.mmtcDeliveryPct << " % & p99<="
+              << g_sla.mmtcDelayMs << " ms\n";
+    std::cout << std::fixed;
+    std::cout.precision(3);
+    std::cout << "\n"
+              << std::string(96, '-') << "\n";
+    std::cout << "slice | mean_tput(Mb/s) | mean_delay(ms) | p99_delay(ms) | loss(%) | "
+                 "SLA_violation_rate\n";
+    std::cout << std::string(96, '-') << "\n";
+
+    for (int s = 0; s < N_SLICES; ++s)
+    {
+        double meanTput = Mean(g_hist[s].winThroughputMbps);
+        double meanDelay = Mean(g_hist[s].allDelaysMs);
+        double p99Delay = Percentile(g_hist[s].allDelaysMs, 0.99);
+        double loss = (g_hist[s].txTot > 0)
+                          ? 100.0 * (double)(g_hist[s].txTot - g_hist[s].rxTot) / g_hist[s].txTot
+                          : 0.0;
+        if (loss < 0.0)
+        {
+            loss = 0.0;
+        }
+        double violRate =
+            (g_hist[s].windows > 0) ? (double)g_hist[s].violations / g_hist[s].windows : 0.0;
+
+        std::cout << std::setw(5) << kSliceName[s] << " | " << std::setw(15) << meanTput << " | "
+                  << std::setw(14) << meanDelay << " | " << std::setw(13) << p99Delay << " | "
+                  << std::setw(7) << loss << " | " << std::setw(10) << (violRate * 100.0) << " %  ("
+                  << g_hist[s].violations << "/" << g_hist[s].windows << " windows)\n";
+    }
+    std::cout << std::string(96, '-') << "\n";
+    std::cout << "KPI CSV written to: " << csvPath << "\n";
+    std::cout << "============================================================\n";
+
+    Simulator::Destroy();
+    return 0;
+}
