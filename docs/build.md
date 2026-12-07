@@ -45,7 +45,8 @@ cmake -S . -B cmake-cache-opt -G Ninja \
   -DCMAKE_BUILD_TYPE=release \
   -DNS3_NATIVE_OPTIMIZATIONS=ON \
   -DNS3_OUTPUT_DIRECTORY=$HOME/ns-allinone-3.48/ns-3.48/build-opt \
-  -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF
+  -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF \
+  -DNS3_ENABLED_MODULES="nr;applications;internet;mobility;antenna;point-to-point;buildings;flow-monitor"
 
 # build just our target (re-run after editing the .cc)
 cmake --build cmake-cache-opt -j8 --target scratch_beamslice-baseline_beamslice-baseline
@@ -57,6 +58,13 @@ cmake --build cmake-cache-opt -j8 --target scratch_beamslice-baseline_beamslice-
 
 Notes:
 - `NS3_EXAMPLES=OFF` / `NS3_TESTS=OFF` keep the configure light, as requested.
+- `NS3_ENABLED_MODULES="..."` restricts the build to the modules the `nr` stack
+  and this simulation need. This is **required** for the optimized profile:
+  with logging compiled out (`NS3_LOG=OFF`), the unrelated `lorawan` contrib
+  module fails to compile (it relies on logging macros). Restricting modules
+  both avoids that and speeds up the build. nr pulls in its own dependencies
+  (spectrum, propagation, lte, …) automatically. The default build has logging
+  on, so it builds every module and does not need this flag.
 - The optimized profile compiles out `NS_LOG` and `NS_ASSERT`, so `--logging`
   has no effect in that build. Use the default build when you need logs/asserts.
 - Rebuild only the scratch target when you change the `.cc`; the first configure
