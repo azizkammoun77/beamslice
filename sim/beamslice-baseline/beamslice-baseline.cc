@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -128,6 +129,39 @@ struct Sla
 
 static Sla g_sla;
 
+// --- Scheduler airtime / beam time-sharing instrumentation (decision #4) ---
+//
+// With ANALOG beamforming the gNB points ONE beam per OFDM symbol. The 5G-LENA
+// scheduler therefore time-division-multiplexes UEs that sit on different beams:
+// they get DIFFERENT symbols (and often different slots), not the same ones.
+// So a URLLC packet can wait in its OWN (per-bearer) RLC buffer simply because
+// the beam is pointing at other UEs — this is airtime starvation, NOT queueing
+// behind eMBB in a shared buffer.
+//
+// To see this directly we tap the gNB MAC "DlScheduling"/"UlScheduling" traces,
+// which report, per grant: the slice's RNTI, the number of symbols (m_numSym),
+// the TB size, and the slot. From that we measure, per slice per window:
+//   * symbols granted  -> the share of symbol-airtime the slice received,
+//   * the gap in slots between two consecutive grants to the SAME UE -> how
+//     long that UE waited for its beam's turn (independent of its buffer).
+struct AirAcc
+{
+    uint64_t symbolsWin = 0;         // granted symbols this window
+    uint64_t tbBytesWin = 0;         // granted TB bytes this window
+    uint64_t grantsWin = 0;          // number of grants this window
+    std::set<uint32_t> slotsWin;     // distinct slots used this window
+    std::vector<double> gapSlotsWin; // per-grant service gaps (in slots)
+    // whole-run totals (for the final summary)
+    uint64_t symbolsTot = 0;
+    std::vector<double> gapSlotsAll;
+};
+
+static AirAcc g_air[N_SLICES];
+static std::map<uint16_t, SliceId> g_rntiSlice; // RNTI -> slice
+static std::map<uint16_t, int64_t> g_lastSlot;  // RNTI -> last absolute slot scheduled
+static uint32_t g_slotsPerSubframe = 8;         // 2^numerology (set in main)
+static double g_slotMs = 0.125;                 // slot duration in ms (set in main)
+
 // The CSV output stream (one row per window per slice).
 static std::ofstream g_csv;
 static Time g_window = MilliSeconds(100); // KPI reporting window
@@ -210,6 +244,45 @@ RxCallback(UeAcc* ue,
 
     ue->rxBytesTot += header.GetSize();
     ue->rxPktsTot++;
+}
+
+// Absolute slot index from a scheduling callback (monotonic over the run).
+// With numerology mu there are 2^mu slots per 1 ms subframe, 10 subframes/frame.
+static int64_t
+AbsSlot(const NrSchedulingCallbackInfo& info)
+{
+    return ((int64_t)info.m_frameNum * 10 + info.m_subframeNum) * g_slotsPerSubframe +
+           info.m_slotNum;
+}
+
+// Connected to the gNB MAC "DlScheduling" and "UlScheduling" traces. Attributes
+// each grant to a slice (via the RNTI map) and records airtime + service gaps.
+static void
+SchedTrace(NrSchedulingCallbackInfo info)
+{
+    auto it = g_rntiSlice.find(info.m_rnti);
+    if (it == g_rntiSlice.end())
+    {
+        return; // not one of our UEs (e.g. broadcast / not yet mapped)
+    }
+    SliceId s = it->second;
+    int64_t slot = AbsSlot(info);
+
+    g_air[s].symbolsWin += info.m_numSym;
+    g_air[s].tbBytesWin += info.m_tbSize;
+    g_air[s].grantsWin++;
+    g_air[s].symbolsTot += info.m_numSym;
+    g_air[s].slotsWin.insert((uint32_t)slot);
+
+    // Gap since this UE was last served = how long its packets waited for airtime.
+    auto lit = g_lastSlot.find(info.m_rnti);
+    if (lit != g_lastSlot.end() && slot > lit->second)
+    {
+        double gap = (double)(slot - lit->second);
+        g_air[s].gapSlotsWin.push_back(gap);
+        g_air[s].gapSlotsAll.push_back(gap);
+    }
+    g_lastSlot[info.m_rnti] = slot;
 }
 
 // ===========================================================================
@@ -321,11 +394,24 @@ DumpWindow()
         g_hist[s].txTot += txPkts;
         g_hist[s].rxTot += rxPkts;
 
+        // --- scheduler airtime / beam time-sharing metrics (decision #4) ---
+        AirAcc& air = g_air[s];
+        uint32_t slotsInWin = (uint32_t)std::llround(winSec * 1000.0 / g_slotMs);
+        // Share of symbol-airtime: granted symbols / (all slots x 14 symbols).
+        double airtimePct =
+            (slotsInWin > 0) ? 100.0 * (double)air.symbolsWin / (slotsInWin * 14.0) : 0.0;
+        uint32_t slotsUsed = (uint32_t)air.slotsWin.size();
+        double meanGapMs = Mean(air.gapSlotsWin) * g_slotMs;
+        double p99GapMs = Percentile(air.gapSlotsWin, 0.99) * g_slotMs;
+
         // Write one CSV row. shareMeeting is only meaningful for eMBB; we still
         // write it for all slices (it is the fraction of UEs at/above 20 Mb/s).
+        // The last five columns are the airtime evidence for decision #4.
         g_csv << tStart << "," << tEnd << "," << kSliceName[s] << "," << activeUes << ","
               << throughputMbps << "," << meanDelayMs << "," << p99DelayMs << "," << lossPct << ","
-              << shareMeeting << "," << (violation ? 1 : 0) << "," << (hadTraffic ? 1 : 0) << "\n";
+              << shareMeeting << "," << (violation ? 1 : 0) << "," << (hadTraffic ? 1 : 0) << ","
+              << airtimePct << "," << slotsUsed << "," << air.symbolsWin << "," << meanGapMs << ","
+              << p99GapMs << "\n";
 
         // Reset the window accumulators for every UE of this slice.
         for (UeAcc& ue : g_ue[s])
@@ -335,6 +421,12 @@ DumpWindow()
             ue.txPktsWin = 0;
             ue.delaysWin.clear();
         }
+        // Reset this slice's airtime window accumulators.
+        air.symbolsWin = 0;
+        air.tbBytesWin = 0;
+        air.grantsWin = 0;
+        air.slotsWin.clear();
+        air.gapSlotsWin.clear();
     }
     g_csv.flush();
 
@@ -360,9 +452,14 @@ main(int argc, char* argv[])
     double centralFrequency = 28e9;  // 28 GHz, FR2
     double bandwidth = 100e6;        // 100 MHz
     uint16_t numerology = 3;         // mu = 3 -> slot 0.125 ms
-    double totalTxPower = 40.0;      // gNB total Tx power [dBm] over the BWP
+    double totalTxPower = 40.0;      // gNB total Tx power [dBm] over the BWP (downlink)
+    double ueTxPower = 23.0;         // UE transmit power [dBm] (uplink; affects mMTC)
     double streetLength = 200.0;     // street length [m] (x axis)
     double sidewalkY = 4.0;          // sidewalk offset from street centre [m]
+    double sensorSpanM = 0.0;        // mMTC span centred on gNB [m]; 0 => whole street
+
+    // Bounded RLC buffer (replaces the demo's ~1 GB buffer; see note below).
+    uint32_t rlcBufferBytes = 65536; // 64 KB per bearer
 
     // --- UE counts per slice ---
     uint32_t nUrllc = 6;  // delivery robots
@@ -393,9 +490,16 @@ main(int argc, char* argv[])
     cmd.AddValue("centralFrequency", "Carrier centre frequency [Hz]", centralFrequency);
     cmd.AddValue("bandwidth", "System bandwidth [Hz]", bandwidth);
     cmd.AddValue("numerology", "NR numerology (mu) of the single BWP", numerology);
-    cmd.AddValue("totalTxPower", "gNB total Tx power over the BWP [dBm]", totalTxPower);
+    cmd.AddValue("totalTxPower", "gNB total Tx power over the BWP [dBm] (downlink)", totalTxPower);
+    cmd.AddValue("ueTxPower", "UE transmit power [dBm] (uplink; affects mMTC)", ueTxPower);
+    cmd.AddValue("rlcBufferBytes", "Per-bearer RLC UM Tx buffer [B] (bounds queueing delay)",
+                 rlcBufferBytes);
     cmd.AddValue("streetLength", "Street length along x [m]", streetLength);
     cmd.AddValue("sidewalkY", "Sidewalk offset from street centre [m]", sidewalkY);
+    cmd.AddValue("sensorSpanM",
+                 "Street span over which mMTC sensors are placed, centred on the gNB [m]; "
+                 "0 = whole street",
+                 sensorSpanM);
     cmd.AddValue("nUrllc", "Number of URLLC UEs (robots)", nUrllc);
     cmd.AddValue("nEmbb", "Number of eMBB UEs (pedestrians)", nEmbb);
     cmd.AddValue("nMmtc", "Number of mMTC UEs (sensors)", nMmtc);
@@ -424,13 +528,26 @@ main(int argc, char* argv[])
 
     g_appStart = appStart;
     g_simStop = simTime;
+    g_slotsPerSubframe = 1u << numerology; // 2^mu slots per 1 ms subframe
+    g_slotMs = 1.0 / g_slotsPerSubframe;   // slot duration in ms
 
     NS_ABORT_MSG_IF(centralFrequency < 0.5e9 || centralFrequency > 100e9,
                     "Carrier frequency out of the supported 0.5-100 GHz range.");
 
-    // Large RLC buffer so the buffer itself is not the bottleneck (as in the
-    // reference demo). Must be set through Config before the devices are built.
-    Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(999999999));
+    // Per-bearer RLC UM transmit buffer. The reference demo set this to ~1 GB,
+    // which is unrealistic: under overload the buffer never drops, so congestion
+    // shows up as UNBOUNDED delay (bufferbloat) instead of loss, and the per-UE
+    // buffer hides which slice is actually starved. We instead bound it.
+    //
+    // Default 64 KB per bearer is a BDP-scale, realistic value: at the eMBB
+    // serving rate (~12-25 Mb/s per UE) it caps the per-bearer queueing delay to
+    // ~20-40 ms (a video playout-buffer scale) while still holding several slots
+    // of data, so HARQ retransmissions and scheduling jitter do not cause
+    // spurious drops. NOTE: this is ONE value for every bearer; a real URLLC
+    // slice would get a much smaller dedicated buffer so overload turns into
+    // early loss rather than delay. Per-slice buffers come with the slice config
+    // in phase 2. Must be set through Config before the devices are built.
+    Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(rlcBufferBytes));
 
     // -----------------------------------------------------------------------
     // 4.2 Topology and mobility.
@@ -496,9 +613,16 @@ main(int argc, char* argv[])
     MobilityHelper sensorMobility;
     sensorMobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
     Ptr<ListPositionAllocator> sensorPos = CreateObject<ListPositionAllocator>();
+    // Spread sensors over a span centred on the gNB's x position. With
+    // sensorSpanM < streetLength the far/NLOS sensors move closer to the gNB,
+    // which raises their uplink SINR (path loss ~ 20*log10(distance)).
+    double gnbX = streetLength / 2.0;
+    double span = (sensorSpanM > 0.0) ? std::min(sensorSpanM, streetLength) : streetLength;
+    double x0 = std::max(0.0, gnbX - span / 2.0);
+    double x1 = std::min(streetLength, gnbX + span / 2.0);
     for (uint32_t i = 0; i < nMmtc; ++i)
     {
-        double x = (nMmtc > 1) ? (streetLength * i / (nMmtc - 1)) : (streetLength / 2.0);
+        double x = (nMmtc > 1) ? (x0 + (x1 - x0) * i / (nMmtc - 1)) : gnbX;
         double y = (i % 2 == 0) ? sidewalkY : -sidewalkY; // alternate kerbs
         sensorPos->Add(Vector(x, y, 1.5));
     }
@@ -558,6 +682,10 @@ main(int argc, char* argv[])
     nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
     nrHelper->SetUeAntennaAttribute("AntennaElement",
                                     PointerValue(CreateObject<IsotropicAntennaModel>()));
+    // UE transmit power (uplink). 5G-LENA's default is only 2 dBm, which is far
+    // below a real handset and starves the mMTC uplink; 23 dBm is the 3GPP
+    // Power Class 3 maximum UE output power and a realistic baseline.
+    nrHelper->SetUePhyAttribute("TxPower", DoubleValue(ueTxPower));
     // gNB: 8x8 array of isotropic elements.
     nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(8));
     nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(8));
@@ -623,6 +751,29 @@ main(int argc, char* argv[])
     nrHelper->AttachToClosestGnb(urllcDev, gnbDev);
     nrHelper->AttachToClosestGnb(embbDev, gnbDev);
     nrHelper->AttachToClosestGnb(mmtcDev, gnbDev);
+
+    // --- Decision #4 instrumentation ---
+    // Tap the gNB MAC scheduling traces (DL for URLLC/eMBB, UL for mMTC) so we
+    // can measure per-slice airtime and per-UE service gaps.
+    Ptr<NrGnbMac> gnbMac = NrHelper::GetGnbMac(gnbDev.Get(0), 0);
+    gnbMac->TraceConnectWithoutContext("DlScheduling", MakeCallback(&SchedTrace));
+    gnbMac->TraceConnectWithoutContext("UlScheduling", MakeCallback(&SchedTrace));
+
+    // RNTIs are assigned during RRC connection setup, which completes shortly
+    // after the simulation starts. Build the RNTI->slice map just before the
+    // traffic (and the first KPI window) begins, so every grant can be attributed.
+    Simulator::Schedule(appStart - MilliSeconds(50), [&]() {
+        auto reg = [&](NetDeviceContainer devs, SliceId sl) {
+            for (uint32_t i = 0; i < devs.GetN(); ++i)
+            {
+                Ptr<NrUeNetDevice> ued = DynamicCast<NrUeNetDevice>(devs.Get(i));
+                g_rntiSlice[ued->GetMac(0)->GetRnti()] = sl;
+            }
+        };
+        reg(urllcDev, URLLC);
+        reg(embbDev, EMBB);
+        reg(mmtcDev, MMTC);
+    });
 
     // -----------------------------------------------------------------------
     // 4.6 Traffic + measurement wiring.
@@ -771,7 +922,8 @@ main(int argc, char* argv[])
     }
     g_csv.setf(std::ios_base::fixed);
     g_csv << "window_start_s,window_end_s,slice,active_ues,throughput_mbps,mean_delay_ms,"
-             "p99_delay_ms,loss_pct,ue_share_meeting_tput,sla_violation,had_traffic\n";
+             "p99_delay_ms,loss_pct,ue_share_meeting_tput,sla_violation,had_traffic,"
+             "airtime_pct,slots_used,sched_symbols,mean_service_gap_ms,p99_service_gap_ms\n";
 
     // First dump one window after traffic starts, then every window until stop.
     Simulator::Schedule(appStart + g_window, &DumpWindow);
@@ -825,7 +977,26 @@ main(int argc, char* argv[])
                   << g_hist[s].violations << "/" << g_hist[s].windows << " windows)\n";
     }
     std::cout << std::string(96, '-') << "\n";
-    std::cout << "KPI CSV written to: " << csvPath << "\n";
+
+    // --- Airtime / beam time-sharing evidence (decision #4) ---
+    // "airtime" = share of all symbol-slots the scheduler granted to the slice.
+    // "gap between grants" = how long a UE waited between two consecutive grants,
+    // i.e. how long its packets sat in its OWN buffer waiting for the beam.
+    std::cout << "\nScheduler airtime & beam time-sharing (why URLLC waits):\n";
+    double measuredSec = (simTime - appStart).GetSeconds();
+    double totalSlots = measuredSec * 1000.0 / g_slotMs;
+    for (int s = 0; s < N_SLICES; ++s)
+    {
+        double airPct = (totalSlots > 0) ? 100.0 * g_air[s].symbolsTot / (totalSlots * 14.0) : 0.0;
+        double meanGap = Mean(g_air[s].gapSlotsAll) * g_slotMs;
+        double p99Gap = Percentile(g_air[s].gapSlotsAll, 0.99) * g_slotMs;
+        std::cout << "  " << std::setw(5) << kSliceName[s] << " : airtime " << std::setw(6) << airPct
+                  << " % | mean gap between grants " << std::setw(7) << meanGap << " ms | p99 gap "
+                  << std::setw(7) << p99Gap << " ms\n";
+    }
+    std::cout << "  (slot = " << g_slotMs << " ms; mapped " << g_rntiSlice.size() << " RNTIs)\n";
+
+    std::cout << "\nKPI CSV written to: " << csvPath << "\n";
     std::cout << "============================================================\n";
 
     Simulator::Destroy();
