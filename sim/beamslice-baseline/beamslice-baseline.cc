@@ -255,11 +255,15 @@ DumpWindow()
         double throughputMbps = (rxBytes * 8.0) / winSec / 1e6;
         double meanDelayMs = Mean(delays);
         double p99DelayMs = Percentile(delays, 0.99);
-        double lossPct = (txPkts > 0) ? (100.0 * (double)(txPkts - rxPkts) / (double)txPkts) : 0.0;
+        // NOTE: cast to double BEFORE subtracting. txPkts and rxPkts are
+        // uint64_t, so "txPkts - rxPkts" would underflow to a huge positive
+        // number when a window receives a packet that was sent in the previous
+        // window (in-flight at the window edge).
+        double lossPct =
+            (txPkts > 0) ? (100.0 * ((double)txPkts - (double)rxPkts) / (double)txPkts) : 0.0;
         if (lossPct < 0.0)
         {
-            // Can happen at window edges: a packet sent in the previous window
-            // is received in this one. Clamp to 0 so loss stays meaningful.
+            // rx > tx at a window edge: clamp to 0 so loss stays meaningful.
             lossPct = 0.0;
         }
 
@@ -804,9 +808,10 @@ main(int argc, char* argv[])
         double meanTput = Mean(g_hist[s].winThroughputMbps);
         double meanDelay = Mean(g_hist[s].allDelaysMs);
         double p99Delay = Percentile(g_hist[s].allDelaysMs, 0.99);
-        double loss = (g_hist[s].txTot > 0)
-                          ? 100.0 * (double)(g_hist[s].txTot - g_hist[s].rxTot) / g_hist[s].txTot
-                          : 0.0;
+        double loss =
+            (g_hist[s].txTot > 0)
+                ? 100.0 * ((double)g_hist[s].txTot - (double)g_hist[s].rxTot) / g_hist[s].txTot
+                : 0.0;
         if (loss < 0.0)
         {
             loss = 0.0;
