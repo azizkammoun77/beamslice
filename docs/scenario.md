@@ -33,6 +33,20 @@ is ~50 % of the single 100 MHz cell's deliverable throughput (~290 Mb/s), i.e. a
 moderate load: eMBB meets its SLA in normal conditions and violates only during radio
 events, rather than being saturated (10 × 25 = 250 Mb/s) or starved of its own SLA.
 
+**URLLC loss granularity:** URLLC generates ~300 packets per 100 ms window (6 UEs ×
+200 B every 2 ms = 3000 pkt/s × 0.1 s). The loss SLA of ≤ 0.1 % is then < 1 packet per
+window — i.e. **"no lost packet in the window"**. So the URLLC loss criterion flips on a
+single drop, and (because p99 delay now sits below 5 ms, see section 9) the URLLC
+**violation rate ≈ the share of windows with ≥ 1 lost packet**. This makes URLLC
+violations a near-direct count of windows hit by a radio loss — the quantity BeamSlice's
+radio prediction is meant to drive down.
+
+**Load scope (phase 0):** only the steady traffic mix above is simulated. eMBB and mMTC
+are **not yet stressed**: the blockers (buses/trucks crossing, section 2) and traffic
+surges (crowd arrival / eMBB surge, robots entering NLOS, section 8) are introduced in
+**phases 2–3**, and those are what will exercise the eMBB and mMTC SLAs. In phase 0 they
+pass almost always by design.
+
 ## 4. Control loop
 - Every **100 ms**, the gNB sends a **KPI report** to the xApp (O-RAN E2 / KPM-like), through ns3-ai.
 - The xApp answers with the **share of radio resources (RBs) per slice**, with a guaranteed minimum per slice.
