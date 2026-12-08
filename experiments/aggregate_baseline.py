@@ -71,6 +71,14 @@ def main() -> None:
     metrics = ["throughput_mbps", "p99_delay_ms", "loss_pct", "violation_rate_pct"]
     agg = per_seed.groupby("slice")[metrics].agg(["mean", "std"]).reindex(SLICES)
 
+    # --- write the mean/std summary as a flat CSV (for versioning as a reference) ---
+    summary_csv = os.path.join(args.dir, "baseline_summary.csv")
+    flat = agg.copy()
+    flat.columns = [f"{m}_{stat}" for m, stat in flat.columns]
+    flat.insert(0, "n_seeds", n_seeds)
+    flat.to_csv(summary_csv)
+    print(f"Summary CSV written to: {summary_csv}")
+
     # --- print table ---
     print(f"BeamSlice baseline over {n_seeds} seeds (mean +/- std across seeds)\n")
     hdr = f"{'slice':6s} {'throughput(Mb/s)':>18s} {'p99 delay(ms)':>16s} {'loss(%)':>12s} {'SLA viol.(%)':>16s}"
