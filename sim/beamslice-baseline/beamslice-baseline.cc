@@ -459,12 +459,13 @@ main(int argc, char* argv[])
     double sensorSpanM = 0.0;        // mMTC span centred on gNB [m]; 0 => whole street
 
     // Bounded RLC buffer (replaces the demo's ~1 GB buffer; see note below).
-    uint32_t rlcBufferBytes = 65536; // 64 KB per bearer
+    uint32_t rlcBufferBytes = 65536;    // 64 KB per bearer
+    double rlcReorderingTimerMs = 10.0; // RLC UM t-Reordering timer [ms] (see note below)
 
     // --- UE counts per slice ---
-    uint32_t nUrllc = 6;  // delivery robots
-    uint32_t nEmbb = 10;  // pedestrians
-    uint32_t nMmtc = 30;  // static sensors
+    uint32_t nUrllc = 6; // delivery robots
+    uint32_t nEmbb = 6;  // pedestrians (6 x 25 Mb/s = 150 Mb/s ~= 50 % cell load)
+    uint32_t nMmtc = 30; // static sensors
 
     // --- traffic: URLLC (downlink CBR) ---
     uint32_t urllcPktBytes = 200;       // 200 B
@@ -494,6 +495,10 @@ main(int argc, char* argv[])
     cmd.AddValue("ueTxPower", "UE transmit power [dBm] (uplink; affects mMTC)", ueTxPower);
     cmd.AddValue("rlcBufferBytes", "Per-bearer RLC UM Tx buffer [B] (bounds queueing delay)",
                  rlcBufferBytes);
+    cmd.AddValue("rlcReorderingTimerMs",
+                 "RLC UM t-Reordering timer [ms] (how long the receiver waits for a missing "
+                 "PDU before flushing; bounds reordering-stall delay)",
+                 rlcReorderingTimerMs);
     cmd.AddValue("streetLength", "Street length along x [m]", streetLength);
     cmd.AddValue("sidewalkY", "Sidewalk offset from street centre [m]", sidewalkY);
     cmd.AddValue("sensorSpanM",
@@ -548,6 +553,22 @@ main(int argc, char* argv[])
     // early loss rather than delay. Per-slice buffers come with the slice config
     // in phase 2. Must be set through Config before the devices are built.
     Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(rlcBufferBytes));
+
+    // RLC UM t-Reordering timer (3GPP TS 38.322 section 5.2.2.2). When an RLC PDU
+    // is missing (e.g. a HARQ failure on the mmWave link), the UM receiver holds
+    // the following in-sequence PDUs and waits up to this timer before flushing
+    // and moving on. ns-3/5G-LENA's default is 100 ms, an LTE-era value: for
+    // URLLC that turns a single air loss into a ~100 ms delivery stall, which
+    // dominates the p99 tail and would inflate any future BeamSlice gain.
+    //
+    // Default 10 ms here: 10 ms (ms10) is a valid 3GPP t-Reordering value
+    // (TS 38.331 RLC-Config IE), and at numerology 3 (0.125 ms slots, HARQ RTT
+    // ~1-2 ms) it still covers a couple of HARQ retransmissions, so genuine
+    // reordering is recovered, while the worst-case reordering stall is bounded
+    // to 10 ms instead of 100 ms. The shorter timer trades a late delivery for an
+    // earlier loss declaration, which is the right choice for URLLC.
+    Config::SetDefault("ns3::NrRlcUm::ReorderingTimer",
+                       TimeValue(MilliSeconds((uint64_t)std::llround(rlcReorderingTimerMs))));
 
     // -----------------------------------------------------------------------
     // 4.2 Topology and mobility.
