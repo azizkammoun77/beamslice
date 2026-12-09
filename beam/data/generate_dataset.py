@@ -58,17 +58,26 @@ def make_ues(rng, n_ue, x_range, sidewalk_y, speed_robot, speed_ped, ue_height):
     return ues
 
 
-def make_buses(rng, n_bus, x_range, bus_speed, bus_lane_y, bus_height):
-    buses = []
-    for j in range(n_bus):
-        direction = 1.0 if j % 2 == 0 else -1.0
-        y = bus_lane_y if j % 2 == 0 else -bus_lane_y  # opposite lanes
-        x0 = rng.uniform(*x_range)
-        buses.append(dict(
-            pos=np.array([x0, y, bus_height], dtype=np.float64),
-            vel=np.array([direction * bus_speed, 0.0, 0.0], dtype=np.float64),
-        ))
-    return buses
+def make_blockers(rng, specs, x_range):
+    """Buses and trucks as movable cuboids.
+
+    specs: list of dicts (kind, count, length, width, height, lane_y, speed).
+    Returns one dict per blocker with pos (cuboid CENTRE, z = height/2 so it sits
+    on the ground), vel, dims [l, w, h], kind. Blockers alternate lanes/directions.
+    """
+    blockers = []
+    for spec in specs:
+        for _ in range(spec["count"]):
+            direction = 1.0 if len(blockers) % 2 == 0 else -1.0
+            y = spec["lane_y"] if direction > 0 else -spec["lane_y"]
+            x0 = rng.uniform(*x_range)
+            blockers.append(dict(
+                pos=np.array([x0, y, spec["height"] / 2.0], dtype=np.float64),
+                vel=np.array([direction * spec["speed"], 0.0, 0.0], dtype=np.float64),
+                dims=np.array([spec["length"], spec["width"], spec["height"]], dtype=np.float64),
+                kind=spec["kind"],
+            ))
+    return blockers
 
 
 def reflect(pos, vel, lo, hi):
@@ -128,6 +137,7 @@ def main():
         ap.add_argument(f"--{k}")
     ap.add_argument("--n-ue", type=int)
     ap.add_argument("--n-bus", type=int)
+    ap.add_argument("--n-truck", type=int)
     ap.add_argument("--duration-s", type=float)
     ap.add_argument("--dt-ms", type=float)
     ap.add_argument("--max-depth", type=int)
@@ -171,14 +181,23 @@ def main():
         scene.add(Receiver(f"ue{i}", u["pos"].tolist()))
 
     bus_xr = tuple(cfg["bus_x_range"])
-    buses = make_buses(rng, cfg["n_bus"], bus_xr, cfg["bus_speed"],
-                       cfg["bus_lane_y"], cfg["bus_height"])
+    specs = [dict(kind="bus", count=cfg["n_bus"], length=cfg["bus_len"],
+                  width=cfg["bus_width"], height=cfg["bus_height"],
+                  lane_y=cfg["bus_lane_y"], speed=cfg["bus_speed"])]
+    if int(cfg.get("n_truck", 0)) > 0:
+        specs.append(dict(kind="truck", count=int(cfg["n_truck"]),
+                          length=float(cfg["truck_len"]), width=float(cfg["truck_width"]),
+                          height=float(cfg["truck_height"]),
+                          lane_y=float(cfg.get("truck_lane_y", cfg["bus_lane_y"])),
+                          speed=float(cfg.get("truck_speed", cfg["bus_speed"]))))
+    blockers = make_blockers(rng, specs, bus_xr)
+    n_blk = len(blockers)
     bus_objs = []
-    for j, b in enumerate(buses):
-        obj = SceneObject(mi_mesh=mi.load_dict({"type": "cube"}), name=f"bus{j}",
+    for j, b in enumerate(blockers):
+        obj = SceneObject(mi_mesh=mi.load_dict({"type": "cube"}), name=f"blk{j}",
                           radio_material=scene.radio_materials[cfg["bus_material"]])
-        # unit cube spans 2 m; scale to a city bus (len x width x height)
-        obj.scaling = [cfg["bus_len"] / 2, cfg["bus_width"] / 2, cfg["bus_height"] / 2]
+        # unit cube spans 2 m; scale to this blocker's length x width x height
+        obj.scaling = (b["dims"] / 2.0).tolist()
         obj.position = b["pos"].tolist()
         obj.velocity = b["vel"].tolist()
         scene.edit(add=obj)
@@ -191,13 +210,15 @@ def main():
     T, U = n_steps, cfg["n_ue"]
     time_s = np.zeros(T, dtype=np.float32)
     positions = np.zeros((T, U, 3), dtype=np.float32)
-    bus_pos = np.zeros((T, cfg["n_bus"], 3), dtype=np.float32)
+    bus_pos = np.zeros((T, n_blk, 3), dtype=np.float32)
     beam_snr_db = np.zeros((T, U, n_beam), dtype=np.float32)
     snr_db = np.zeros((T, U), dtype=np.float32)
     best_beam = np.zeros((T, U), dtype=np.int16)
     los_blocked = np.zeros((T, U), dtype=np.uint8)
 
-    print(f"generating {T} steps x {U} UEs x {cfg['n_bus']} buses "
+    n_truck = int(cfg.get("n_truck", 0))
+    print(f"generating {T} steps x {U} UEs x {n_blk} blockers "
+          f"({cfg['n_bus']} bus + {n_truck} truck) "
           f"(dt={cfg['dt_ms']} ms, max_depth={md}, {n_beam} beams)")
     t_start = time.time()
     for t in range(T):
@@ -207,8 +228,8 @@ def main():
             u["pos"][0], u["vel"][0] = reflect(u["pos"][0], u["vel"][0], *xr)
             scene.get(f"ue{i}").position = u["pos"].tolist()
             positions[t, i] = u["pos"]
-        # advance + apply bus positions
-        for j, b in enumerate(buses):
+        # advance + apply blocker (bus/truck) positions
+        for j, b in enumerate(blockers):
             b["pos"] += b["vel"] * dt_s
             b["pos"][0], b["vel"][0] = reflect(b["pos"][0], b["vel"][0], *bus_xr)
             bus_objs[j].position = b["pos"].tolist()
@@ -243,8 +264,10 @@ def main():
                             gen_seconds=gen_s))
         g = h.create_group("run_000")
         g.attrs.update(dict(seed=cfg["seed"], n_ue=U, n_bus=cfg["n_bus"],
+                            n_truck=n_truck, n_blocker=n_blk,
                             duration_s=cfg["duration_s"],
-                            ue_class=[u["cls"] for u in ues]))
+                            ue_class=[u["cls"] for u in ues],
+                            blocker_kind=[b["kind"] for b in blockers]))
         for name, arr in [("time_s", time_s), ("positions", positions), ("bus_pos", bus_pos),
                           ("beam_snr_db", beam_snr_db), ("snr_db", snr_db),
                           ("best_beam", best_beam), ("los_blocked", los_blocked)]:

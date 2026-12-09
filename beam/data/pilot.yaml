@@ -20,7 +20,7 @@ ue_height: 1.5
 speed_robot: [1.0, 2.0]       # m/s (URLLC robots)
 speed_ped: [1.2, 1.6]         # m/s (eMBB pedestrians, ~1.4)
 
-# --- buses (blockers) ---
+# --- blockers: buses (3.4 m) and optional trucks (4 m, taller) ---
 n_bus: 2
 bus_x_range: [-90.0, 90.0]    # full canyon
 bus_lane_y: 2.0               # driving lanes at +/- 2 m
@@ -29,6 +29,12 @@ bus_len: 12.0
 bus_width: 2.5
 bus_height: 3.4
 bus_material: concrete
+n_truck: 0                    # taller blockers; 0 = none
+truck_len: 10.0
+truck_width: 2.6
+truck_height: 4.0
+truck_lane_y: 2.0
+truck_speed: 10.0
 
 # --- sampling / tracing ---
 duration_s: 10.0
