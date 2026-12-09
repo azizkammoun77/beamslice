@@ -1,0 +1,13 @@
+# Ray-tracing environment for BeamSlice phase 1 (separate from ~/venvs/ns3ml).
+# Create with:  python3 -m venv ~/venvs/sionna && source ~/venvs/sionna/bin/activate
+#               pip install -r beam/requirements-sionna.txt
+#
+# sionna-rt pulls in mitsuba (ray tracer) and drjit (JIT). On CPU it uses the
+# Dr.Jit LLVM backend, which needs libLLVM at runtime — already present on this
+# machine (libllvm20 / libllvm17t64), so no apt package was required.
+#
+# Pinned to the versions validated by beam/smoke_test_sionna.py:
+#   sionna-rt 2.2.1 · mitsuba 3.9.1 · drjit 1.5.0
+sionna-rt==2.2.1
+h5py            # dataset storage (HDF5)
+pyyaml          # dataset config files

@@ -6,3 +6,6 @@ __pycache__/
 *.log
 experiments/results/
 data/raw/
+beam/data/datasets/
+*.h5
+*.hdf5
