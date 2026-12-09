@@ -168,13 +168,13 @@ appends are cheap.
      ├─ time_s        [T]            float32
      ├─ positions     [T, N_UE, 3]   float32   # UE xyz
      ├─ bus_pos       [T, N_BUS, 3]  float32
-     ├─ beam_gain_db  [T, N_UE, 64]  float32   # the beam-gain vector (feature)
+     ├─ beam_snr_db   [T, N_UE, 64]  float32   # per-beam SNR = the beam-gain vector (feature)
      ├─ snr_db        [T, N_UE]      float32   # serving-beam SNR
      ├─ best_beam     [T, N_UE]      int16     # serving-beam index 0..63
      └─ los_blocked   [T, N_UE]      uint8     # 1 = LOS occluded
 ```
 
-**Size estimate:** the feature `beam_gain_db` dominates: `T·N_UE·64·4 B`. Full dataset
+**Size estimate:** the feature `beam_snr_db` dominates: `T·N_UE·64·4 B`. Full dataset
 ≈ 19 runs × 6000 steps × 4 UE × 64 × 4 B ≈ **120 MB** for the beam gains (+ ~10 % for the
 rest) → **~130 MB total**. Tiny; the cost is compute, not storage. Raw data is gitignored
 (`beam/data/datasets/`, `*.h5`); only code, this doc, configs and small figures are
@@ -190,14 +190,14 @@ the HDF5 attrs, so any run is exactly reproducible. Split seed ranges are disjoi
 
 ## 8. Compute: pilot, extrapolation, local vs cloud
 
-The pilot (§ step 1.2.5) is **1 run, 4 UEs, 10 s, 1–2 buses** = 1000 steps. From the
-smoke test (~1.9 s per solver call, 1 RX, max_depth 5) a 4-UE call with a bus is expected
-at ~2–4 s/step, i.e. a **~30–60 min pilot on this CPU** — this is measured for real and
-reported with the pilot results, and anything over ~20 min is confirmed with the user
-before launching.
+The pilot (§ step 1.2.5) is **1 run, 4 UEs, 10 s, 2 buses** = 1000 steps. **Measured**
+on this CPU: **~0.33–0.40 s per solver call** (4 UEs + 2 buses, max_depth 3) — the smoke
+test's 1.9 s was almost all one-time Dr.Jit JIT warmup. So the pilot is **~6–7 min**, well
+under the 20-min threshold.
 
-Extrapolating to the full ~114k calls → **tens of CPU-hours**, which is impractical on
-this laptop (no NVIDIA GPU; Intel Iris Xe is not supported by Dr.Jit CUDA). Plan:
+Extrapolating to the full ~114k calls → **~11 CPU-hours** at max_depth 3 (~16 h at depth
+5), which is impractical on this laptop (no NVIDIA GPU; Intel Iris Xe is not supported by
+Dr.Jit CUDA). Plan:
 - **Local (this CPU):** the pilot, all code/debugging, the sanity-check figures, and the
   design of the generator. Keep `max_depth` modest (3–5) and reuse one solver.
 - **Cloud (Colab / Kaggle, NVIDIA GPU):** the full dataset generation. Sionna RT on a GPU

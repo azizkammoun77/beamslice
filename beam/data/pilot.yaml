@@ -1,0 +1,40 @@
+# Pilot dataset config (step 1.2.5): 1 scene, 4 UEs, 10 s, 2 buses.
+# See docs/phase1-data.md. Override any key on the CLI (e.g. --duration-s 2).
+
+# --- scene / radio ---
+scene: simple_street_canyon   # built-in ~186 m canyon
+freq_hz: 28.0e+9              # 28 GHz (FR2)  (note: YAML needs the + in the exponent)
+tx_pos: [0.0, -8.0, 10.0]     # gNB: side of street, 10 m high
+p_tx_dbm: 40.0                # gNB Tx power (scenario)
+n0_dbm: -87.0                 # kTB*NF: 100 MHz, NF 7 dB -> -174+80+7
+
+# --- codebook (8x8 UPA -> 64 DFT beams) ---
+n_az: 8
+n_el: 8
+
+# --- UEs ---
+n_ue: 4
+ue_x_range: [5.0, 180.0]      # along the street
+sidewalk_y: 4.0               # +/- sidewalk offset from centre
+ue_height: 1.5
+speed_robot: [1.0, 2.0]       # m/s (URLLC robots)
+speed_ped: [1.2, 1.6]         # m/s (eMBB pedestrians, ~1.4)
+
+# --- buses (blockers) ---
+n_bus: 2
+bus_x_range: [-90.0, 90.0]    # full canyon
+bus_lane_y: 2.0               # driving lanes at +/- 2 m
+bus_speed: 10.0               # m/s
+bus_len: 12.0
+bus_width: 2.5
+bus_height: 3.4
+bus_material: concrete
+
+# --- sampling / tracing ---
+duration_s: 10.0
+dt_ms: 10.0
+max_depth: 3
+
+# --- seed / output ---
+seed: 0
+out: data/raw/beam/pilot_seed0.h5

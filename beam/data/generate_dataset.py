@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Generate a ray-traced beam/link/blockage dataset with Sionna RT.
+
+See docs/phase1-data.md for the design. For every time step and every UE we trace
+the channel from an 8x8 gNB UPA, apply a 64-beam DFT codebook, and record the
+per-beam SNR, the serving beam, the serving SNR, and whether the LOS path is
+blocked. Output is one HDF5 file (one group per run).
+
+Run in the ray-tracing venv:
+    source ~/venvs/sionna/bin/activate
+    python beam/data/generate_dataset.py --config beam/data/pilot.yaml
+Any config key can be overridden on the CLI, e.g. --duration-s 2 --n-ue 2.
+"""
+import argparse
+import datetime as dt
+import subprocess
+import time
+
+import numpy as np
+import yaml
+
+
+# --------------------------------------------------------------------------- #
+# DFT codebook
+# --------------------------------------------------------------------------- #
+def dft_codebook(n_az: int, n_el: int) -> np.ndarray:
+    """2-D DFT grid-of-beams for an (n_el x n_az) UPA.
+
+    Returns W with shape [n_el*n_az, n_az*n_el]: each column is a unit-norm beam
+    weight over the array elements. Element order is row-major (el, az), matching
+    Sionna's PlanarArray(num_rows=n_el, num_cols=n_az).
+    """
+    def dft(n):
+        k = np.arange(n)
+        return np.exp(-2j * np.pi * np.outer(k, k) / n) / np.sqrt(n)
+
+    w = np.kron(dft(n_el), dft(n_az))  # [n_el*n_az, n_el*n_az]
+    return w.astype(np.complex64)
+
+
+# --------------------------------------------------------------------------- #
+# UE trajectories and bus trajectories (deterministic given the seed)
+# --------------------------------------------------------------------------- #
+def make_ues(rng, n_ue, x_range, sidewalk_y, speed_robot, speed_ped, ue_height):
+    """One dict per UE: start position, velocity, class."""
+    ues = []
+    for i in range(n_ue):
+        is_robot = (i % 2 == 0)
+        speed = rng.uniform(*speed_robot) if is_robot else rng.uniform(*speed_ped)
+        direction = rng.choice([-1.0, 1.0])
+        y = sidewalk_y if (i % 4 < 2) else -sidewalk_y  # both sidewalks
+        x0 = rng.uniform(*x_range)
+        ues.append(dict(
+            pos=np.array([x0, y, ue_height], dtype=np.float64),
+            vel=np.array([direction * speed, 0.0, 0.0], dtype=np.float64),
+            cls="robot" if is_robot else "ped",
+        ))
+    return ues
+
+
+def make_buses(rng, n_bus, x_range, bus_speed, bus_lane_y, bus_height):
+    buses = []
+    for j in range(n_bus):
+        direction = 1.0 if j % 2 == 0 else -1.0
+        y = bus_lane_y if j % 2 == 0 else -bus_lane_y  # opposite lanes
+        x0 = rng.uniform(*x_range)
+        buses.append(dict(
+            pos=np.array([x0, y, bus_height], dtype=np.float64),
+            vel=np.array([direction * bus_speed, 0.0, 0.0], dtype=np.float64),
+        ))
+    return buses
+
+
+def reflect(pos, vel, lo, hi):
+    """Advance 1-D position with reflection at [lo, hi] (keeps movers in-scene)."""
+    if pos < lo:
+        return lo + (lo - pos), -vel
+    if pos > hi:
+        return hi - (pos - hi), -vel
+    return pos, vel
+
+
+# --------------------------------------------------------------------------- #
+# Per-UE channel features from a solved Paths object
+# --------------------------------------------------------------------------- #
+def beam_features(paths, W, p_tx_dbm, n0_dbm):
+    """Return per-beam SNR [n_ue, n_beam], best beam [n_ue], serving SNR [n_ue]."""
+    a = paths.a
+    a = (a[0].numpy() + 1j * a[1].numpy()) if isinstance(a, (tuple, list)) else a.numpy()
+    a = np.asarray(a)  # [n_rx, n_rx_ant, n_tx=1, n_tx_ant=64, n_paths]
+    # narrowband channel: sum path coefficients -> H[n_rx, n_rx_ant, n_tx_ant]
+    H = a[:, :, 0, :, :].sum(axis=-1)                      # [n_rx, 2, 64]
+    HW = np.einsum("rae,eb->rab", H, W)                    # [n_rx, 2, n_beam]
+    gain = (np.abs(HW) ** 2).sum(axis=1)                   # [n_rx, n_beam] (MRC over UE ant)
+    gain = np.maximum(gain, 1e-20)
+    beam_snr_db = (p_tx_dbm + 10.0 * np.log10(gain) - n0_dbm).astype(np.float32)
+    best = np.argmax(beam_snr_db, axis=1).astype(np.int16)
+    serving_snr = beam_snr_db[np.arange(beam_snr_db.shape[0]), best].astype(np.float32)
+    return beam_snr_db, best, serving_snr
+
+
+def los_flags(paths, n_ue):
+    """1 if the direct (zero-interaction) LOS path is present for the UE, else 0."""
+    inter = np.asarray(paths.interactions.numpy())  # [depth, n_rx, n_tx, n_paths]
+    valid = np.asarray(paths.valid.numpy())         # [n_rx, n_tx, n_paths]
+    out = np.zeros(n_ue, dtype=np.uint8)
+    for i in range(n_ue):
+        has_los = any(valid[i, 0, p] and np.all(inter[:, i, 0, p] == 0)
+                      for p in range(valid.shape[-1]))
+        out[i] = 1 if has_los else 0
+    return out  # 1 = LOS present; blockage label = 1 - this
+
+
+# --------------------------------------------------------------------------- #
+def git_commit():
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
+                                       text=True).strip()
+    except Exception:
+        return "unknown"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    # overrides
+    for k in ["scene", "out"]:
+        ap.add_argument(f"--{k}")
+    ap.add_argument("--n-ue", type=int)
+    ap.add_argument("--n-bus", type=int)
+    ap.add_argument("--duration-s", type=float)
+    ap.add_argument("--dt-ms", type=float)
+    ap.add_argument("--max-depth", type=int)
+    ap.add_argument("--seed", type=int)
+    args = ap.parse_args()
+
+    with open(args.config) as f:
+        cfg = yaml.safe_load(f)
+    for k, v in vars(args).items():
+        if k != "config" and v is not None:
+            cfg[k.replace("-", "_")] = v
+
+    import mitsuba as mi
+    import sionna.rt as rt
+    from sionna.rt import (PathSolver, PlanarArray, Receiver, SceneObject,
+                           Transmitter, load_scene)
+
+    # coerce numeric keys that YAML may read as strings (e.g. "28.0e9")
+    for k in ["freq_hz", "p_tx_dbm", "n0_dbm", "bus_speed", "duration_s", "dt_ms"]:
+        cfg[k] = float(cfg[k])
+
+    rng = np.random.default_rng(cfg["seed"])
+    n_steps = int(round(cfg["duration_s"] / (cfg["dt_ms"] / 1000.0)))
+    dt_s = cfg["dt_ms"] / 1000.0
+    n_az, n_el = cfg["n_az"], cfg["n_el"]
+    n_beam = n_az * n_el
+    W = dft_codebook(n_az, n_el)
+
+    # ---- scene + arrays + gNB ----
+    scene = load_scene(getattr(rt.scene, cfg["scene"]))
+    scene.frequency = cfg["freq_hz"]
+    scene.tx_array = PlanarArray(num_rows=n_el, num_cols=n_az, pattern="iso", polarization="V")
+    scene.rx_array = PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
+    scene.add(Transmitter("gnb", cfg["tx_pos"]))
+
+    # ---- UEs (receivers) and buses (movable cuboids) ----
+    xr = tuple(cfg["ue_x_range"])
+    ues = make_ues(rng, cfg["n_ue"], xr, cfg["sidewalk_y"],
+                   cfg["speed_robot"], cfg["speed_ped"], cfg["ue_height"])
+    for i, u in enumerate(ues):
+        scene.add(Receiver(f"ue{i}", u["pos"].tolist()))
+
+    bus_xr = tuple(cfg["bus_x_range"])
+    buses = make_buses(rng, cfg["n_bus"], bus_xr, cfg["bus_speed"],
+                       cfg["bus_lane_y"], cfg["bus_height"])
+    bus_objs = []
+    for j, b in enumerate(buses):
+        obj = SceneObject(mi_mesh=mi.load_dict({"type": "cube"}), name=f"bus{j}",
+                          radio_material=scene.radio_materials[cfg["bus_material"]])
+        # unit cube spans 2 m; scale to a city bus (len x width x height)
+        obj.scaling = [cfg["bus_len"] / 2, cfg["bus_width"] / 2, cfg["bus_height"] / 2]
+        obj.position = b["pos"].tolist()
+        obj.velocity = b["vel"].tolist()
+        scene.edit(add=obj)
+        bus_objs.append(obj)
+
+    solver = PathSolver()
+    p_tx, n0, md = cfg["p_tx_dbm"], cfg["n0_dbm"], cfg["max_depth"]
+
+    # ---- storage ----
+    T, U = n_steps, cfg["n_ue"]
+    time_s = np.zeros(T, dtype=np.float32)
+    positions = np.zeros((T, U, 3), dtype=np.float32)
+    bus_pos = np.zeros((T, cfg["n_bus"], 3), dtype=np.float32)
+    beam_snr_db = np.zeros((T, U, n_beam), dtype=np.float32)
+    snr_db = np.zeros((T, U), dtype=np.float32)
+    best_beam = np.zeros((T, U), dtype=np.int16)
+    los_blocked = np.zeros((T, U), dtype=np.uint8)
+
+    print(f"generating {T} steps x {U} UEs x {cfg['n_bus']} buses "
+          f"(dt={cfg['dt_ms']} ms, max_depth={md}, {n_beam} beams)")
+    t_start = time.time()
+    for t in range(T):
+        # advance + apply UE positions
+        for i, u in enumerate(ues):
+            u["pos"] += u["vel"] * dt_s
+            u["pos"][0], u["vel"][0] = reflect(u["pos"][0], u["vel"][0], *xr)
+            scene.get(f"ue{i}").position = u["pos"].tolist()
+            positions[t, i] = u["pos"]
+        # advance + apply bus positions
+        for j, b in enumerate(buses):
+            b["pos"] += b["vel"] * dt_s
+            b["pos"][0], b["vel"][0] = reflect(b["pos"][0], b["vel"][0], *bus_xr)
+            bus_objs[j].position = b["pos"].tolist()
+            bus_pos[t, j] = b["pos"]
+
+        paths = solver(scene, max_depth=md, los=True, specular_reflection=True,
+                       diffuse_reflection=False, refraction=True, seed=cfg["seed"])
+        bsnr, best, ssnr = beam_features(paths, W, p_tx, n0)
+        beam_snr_db[t] = bsnr
+        best_beam[t] = best
+        snr_db[t] = ssnr
+        los_blocked[t] = 1 - los_flags(paths, U)
+        time_s[t] = t * dt_s
+
+        if (t + 1) % 100 == 0 or t == T - 1:
+            el = time.time() - t_start
+            print(f"  step {t+1}/{T}  {1000*el/(t+1):.0f} ms/step  "
+                  f"(elapsed {el:.0f}s, eta {el/(t+1)*(T-t-1):.0f}s)")
+
+    gen_s = time.time() - t_start
+
+    # ---- write HDF5 ----
+    import h5py
+    import os
+    os.makedirs(os.path.dirname(cfg["out"]), exist_ok=True)
+    with h5py.File(cfg["out"], "w") as h:
+        h.attrs.update(dict(freq_hz=cfg["freq_hz"], n_az=n_az, n_el=n_el, n_beam=n_beam,
+                            dt_ms=cfg["dt_ms"], scene=cfg["scene"], tx_pos=cfg["tx_pos"],
+                            p_tx_dbm=p_tx, n0_dbm=n0, max_depth=md,
+                            sionna_rt_version=rt.__version__, git_commit=git_commit(),
+                            created_utc=dt.datetime.now(dt.timezone.utc).isoformat(),
+                            gen_seconds=gen_s))
+        g = h.create_group("run_000")
+        g.attrs.update(dict(seed=cfg["seed"], n_ue=U, n_bus=cfg["n_bus"],
+                            duration_s=cfg["duration_s"],
+                            ue_class=[u["cls"] for u in ues]))
+        for name, arr in [("time_s", time_s), ("positions", positions), ("bus_pos", bus_pos),
+                          ("beam_snr_db", beam_snr_db), ("snr_db", snr_db),
+                          ("best_beam", best_beam), ("los_blocked", los_blocked)]:
+            g.create_dataset(name, data=arr, compression="gzip")
+
+    blk = 100.0 * los_blocked.mean()
+    print(f"\ndone in {gen_s:.0f}s ({1000*gen_s/T:.0f} ms/step). blockage={blk:.1f}% of UE-steps")
+    print(f"wrote {cfg['out']}")
+
+
+if __name__ == "__main__":
+    main()
