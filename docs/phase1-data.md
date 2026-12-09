@@ -25,11 +25,16 @@ hand-built one. Why:
 **gNB placement:** on the side of the street, 10 m high, mid-canyon — `[0, -8, 10]`
 (x=mid, y toward one kerb, z=10), matching the scenario's side-mounted gNB.
 
-**Held-out UNSEEN scene (generalization test):** a *geometrically different* canyon —
-`simple_street_canyon_with_cars` (different building layout + parked cars) and, if time
-allows, `etoile` (a very different urban junction). The model is trained only on
-`simple_street_canyon`; the unseen scene tests whether the predictor generalizes to a
-street it has never seen, which is the real question for deployment.
+**Held-out UNSEEN scenes (generalization test) — two difficulty levels.** The model is
+trained only on `simple_street_canyon`; these two scenes, never seen in training, test
+whether the predictor generalizes to a street it was not fitted on — the real question
+for deployment:
+- **Intermediate — `simple_street_canyon_with_cars`:** same canyon geometry but with
+  parked cars added. A mild distribution shift (extra low scatterers / partial
+  occluders) that still shares the overall street layout.
+- **Hard — `etoile`:** a very different, large urban junction (multiple radiating
+  avenues, open intersection). A strong shift in geometry and multipath structure;
+  the predictor's accuracy here is the pessimistic bound on generalization.
 
 ---
 
@@ -71,6 +76,30 @@ N0 = kTB·NF :  B = 100 MHz, NF = 7 dB  →  N0 ≈ −174 + 10log10(100e6) + 7 
 
 with `P_tx = 40 dBm` (scenario). The **serving beam** at time `t` is `argmax_b SNR_b`.
 
+### 2.1 Model inputs vs ground truth (realistic measurement)
+
+**A real gNB does not measure all 64 beams every 10 ms.** The full 64-beam SNR vector
+is expensive to sweep, so in a real system it is refreshed only periodically (an
+SSB/CSI-RS beam sweep), while the *serving* beam is monitored continuously. We mirror
+that split so the model is never fed information a real gNB would not have:
+
+- **Ground truth (stored, never a model input):** the full per-step 64-beam vector
+  `beam_snr_db[t]`. We keep it at every step only to *derive labels and analysis*
+  (true best beam, true SNR, blockage), never as a live feature.
+- **Model inputs (a view/transform, not stored):** produced from the stored data by
+  `beam/data/dataset.py::ssb_sweep_view`:
+  - `serving_snr_db[t]` — SNR on the UE's **currently held** beam at *every* step
+    (continuous monitoring → drops during a blockage even if the sweep is stale).
+  - `held_sweep_vec[t]`, `held_best_beam[t]` — the full 64-beam vector and chosen beam
+    from the **most recent periodic sweep**, *held* between sweeps.
+  - `time_since_sweep_ms[t]`.
+  - **Sweep period = 20 ms by default (`--sweep-ms`), configurable.** Because it is a
+    transform over the stored data, the period can change **without regenerating the
+    ray-traced dataset** — we can study how input staleness hurts prediction for free.
+
+This keeps the realism knob (how often the gNB really sweeps) orthogonal to the
+expensive ray tracing.
+
 ---
 
 ## 3. Mobility (UEs)
@@ -101,6 +130,12 @@ Positions are advanced by `Δt` each step: `p ← p + v·Δt`.
 - 1–2 buses, looping along the canyon with random start phases, give intermittent
   blockages of realistic duration (a 12 m bus crossing a ~3 m LOS corridor at 10 m/s
   blocks for ≈ (12+3)/10 ≈ 1.5 s per pass).
+- **Trucks (≈ 10 m × 2.6 m × 4.0 m)** are taller blockers that occlude a higher LOS
+  corridor (far UEs whose ray clears a 3.4 m bus can still be blocked by a 4 m truck).
+  The generator takes a list of blocker *specs* (`make_blockers`); `--n-bus` and
+  `--n-truck` set how many of each, all placed on the ground (`z = height/2`) in the
+  driving lane. A blocker **sweep** over `n_bus ∈ {2,4,6}` plus 1–2 trucks picks the
+  density that yields ~5–10 % SNR-drop events (see §8); its results are pending.
 
 Moving objects by reassigning `position` (rather than reloading the scene) is the cheap
 path: the acceleration structure is updated in place.
@@ -130,6 +165,14 @@ path: the acceleration structure is updated in place.
 Each *run* has its own seed → distinct UE trajectories and bus phases. ~19 runs ×
 6000 steps = ~114k ray-trace calls for the full dataset.
 
+**The split is by whole simulation run (disjoint seeds), never by random time steps.**
+Consecutive 10 ms samples within a run are almost identical (a UE moves ≤2 cm, the best
+beam changes by at most ~1 DFT bin), so a random per-step split would leak nearly
+duplicate neighbours from the same trajectory into train *and* test — inflating the
+apparent accuracy and hiding exactly the generalization we care about. Train / val /
+test therefore never share a run or a seed; the dataloader draws windows only from
+within a single run, and whole runs are assigned to one split.
+
 ---
 
 ## 6. Labels to derive
@@ -139,18 +182,41 @@ are derived by shifting:
 
 - **`best_beam[t+h]`** — the serving beam index at `t+h` (64-way classification target).
 - **`future_snr[t+h]`** — the SNR (dB) of that future best beam (regression target).
-- **`blockage[t+h]`** — a binary flag. Primary definition = **geometric**: the direct
-  (LOS) path between gNB and UE is occluded at `t+h` (the ray tracer tells us whether a
-  depth-0 LOS path exists — exact ground truth). Secondary / cross-check =
-  **SNR-based**: best-beam SNR at `t+h` drops **> X = 10 dB** below its running baseline
-  (median over the preceding 200 ms).
-  - Why X = 10 dB: at 28 GHz a LOS→NLOS transition typically costs 15–30 dB, so 10 dB
-    captures genuine blockages while staying above small-scale fading (a few dB). We store
-    the raw SNR too, so X can be retuned without regenerating data.
+- **`blockage[t+h]`** — a binary flag, with a **primary** and a **secondary** definition:
 
-We store the raw per-step quantities (`best_beam`, `snr_db`, `los_blocked`) and derive the
-horizon-shifted labels in the dataloader, so horizons/thresholds can change without a new
-ray-trace run.
+  **PRIMARY = SNR-drop** (`dataset.py::snr_drop_blockage`). This is the label that
+  matters, because *loss of SNR is what actually drops packets* — a link can lose its
+  geometric LOS yet keep serviceable SNR via a strong reflection, and that is not an
+  outage worth predicting. Precise definition:
+
+  ```
+  R(t)        = median of best-beam SNR over the strictly-causal window [t − W, t)
+                (the W = 200 ms of samples immediately BEFORE t, not including t)
+  blockage(t) = 1   iff   best_snr(t) < R(t) − X,   X = 10 dB
+  ```
+
+  - The reference is the **best achievable SNR** (max over the codebook = `snr_db`),
+    not the stale serving beam, so the label flags degradation of the *link itself*,
+    not a sweep that merely pointed at the wrong beam.
+  - `W = 200 ms` trailing median is robust to a single-step fade spike and to the slow
+    drift of SNR as the UE walks; it is strictly causal so it never peeks at the drop.
+  - The first `< 5` samples of a run have no baseline and are labelled 0.
+  - Why X = 10 dB: a 28 GHz LOS→NLOS transition costs 15–30 dB, so 10 dB captures
+    genuine blockages while staying above small-scale fading (a few dB).
+
+  **SECONDARY = geometric LOS** (`los_flags` → `los_blocked`): the direct zero-interaction
+  path between gNB and UE is absent at `t+h` (exact ray-tracer ground truth). Kept as a
+  cross-check and a physical explanation of a drop.
+
+  **We report how often the two disagree** (`dataset.py::label_disagreement`), over all
+  UE-steps of the sweep: `los_only` (LOS lost but SNR held — a strong reflection saved
+  the link, *not* an outage) and `snr_only` (SNR dropped ≥10 dB with LOS still present —
+  fading or a bad held beam). A large `los_only` fraction is the concrete evidence that
+  the geometric flag over-counts outages and that the SNR-drop label is the right primary.
+
+Both X and W are arguments of the view, and horizon-shifted labels are derived in the
+dataloader from the stored raw quantities (`best_beam`, `snr_db`, `los_blocked`,
+`beam_snr_db`), so horizons/thresholds/sweep-period change **without a new ray-trace run**.
 
 ---
 
@@ -164,7 +230,7 @@ appends are cheap.
 ├─ attrs: freq_hz, n_az, n_el, n_beam, dt_ms, scene, tx_pos, p_tx_dbm, n0_dbm,
 │         sionna_rt_version, git_commit, created_utc
 └─ run_000/ … run_NNN/
-     ├─ attrs: seed, n_ue, n_bus, duration_s, ue_class[]
+     ├─ attrs: seed, n_ue, n_bus, n_truck, n_blocker, duration_s, ue_class[], blocker_kind[]
      ├─ time_s        [T]            float32
      ├─ positions     [T, N_UE, 3]   float32   # UE xyz
      ├─ bus_pos       [T, N_BUS, 3]  float32
