@@ -100,6 +100,15 @@ that split so the model is never fed information a real gNB would not have:
 This keeps the realism knob (how often the gNB really sweeps) orthogonal to the
 expensive ray tracing.
 
+**Planned for phase 1.4 (dataloader, no code yet):** the model inputs (`serving_snr_db`
+and the held SSB sweep vector) will be made measurement-realistic in the dataloader:
+- a **measurement floor**: beams below a detectability threshold are set to the floor
+  value (a real UE cannot report a beam it does not detect);
+- **1 dB quantization**, like 3GPP RSRP reporting (1 dB steps).
+
+Both are transforms of the inputs only; the raw HDF5 (`beam_snr_db`, `snr_db`, …) stays
+unchanged and the labels are still derived from the unquantized ground truth.
+
 ---
 
 ## 3. Mobility (UEs)
@@ -111,10 +120,19 @@ Matching `docs/scenario.md`:
 
 Each UE gets a trajectory: a start position on a sidewalk (x random in `[-85, 85]`,
 i.e. inside the canyon, whose x extent is ≈ [−94, 92] with the gNB at x = 0;
-y = ±4 with UEs split across both sidewalks, z = 1.5 m), a near-constant along-street
-velocity (speed sampled per class, direction ±x), and **specular reflection at the street ends** so it stays in-scene.
-Small per-step lateral jitter (σ = 0.1 m) adds realism without leaving the sidewalk.
-Positions are advanced by `Δt` each step: `p ← p + v·Δt`.
+y = ±4, z = 1.5 m), a constant along-street speed (sampled per class, direction ±x), and
+**specular reflection at the street ends** so it stays in-scene. There is no lateral
+motion: each UE keeps its sidewalk y. Positions are advanced by `Δt` each step:
+`p ← p + v·Δt`. `n_ue_plus` sets how many UEs walk on the +y sidewalk (the far side from
+the gNB, the only side a passing bus can block, see §4); unset, UEs alternate in pairs.
+
+**Per-scene placement** (`scene_overrides` in `pilot.yaml`, checked by
+`beam/tests/preflight_positions.py`: every UE, blocker and the gNB on free ground and
+inside the scene for the full run, and a blocker lane between every +y UE and the gNB):
+- `simple_street_canyon_with_cars`: parked cars occupy y ∈ [−5.75, −4.0] at x ≈ −30, 2,
+  30, so the −y sidewalk moves to **y = −7** (`sidewalk_y_neg`).
+- `etoile`: the strip y ∈ [−12, 8] is free ground only for x ∈ [−200, 40], so the street
+  frame shifts there: gNB at **x = −60**, UEs in x ∈ [−145, 25], blockers in [−150, 30].
 
 ---
 
@@ -143,11 +161,30 @@ Positions are advanced by `Δt` each step: `p ← p + v·Δt`.
   | 4 | 2.1 % | 2 / 425 ms | 1.0 /s per UE | 11.3 % |
   | 6 | 2.7 % | 3 / 357 ms | 1.3 /s per UE | 11.5 % |
 
-  **Chosen: n_bus = 6 + 2 trucks**, the closer of the two, though still below target.
   The gNB is at y = −8, so only blockers in the y = +2 lane can occlude, and only for
-  UEs on the y = +4 sidewalk. In this seed one UE carries every event (8.5 % / 10.7 % of
-  its steps). LOS loss is about 4× more frequent than SNR drop (`los_only` ≈ 9 % of
-  UE-steps), because canyon reflections often keep the SNR within 10 dB.
+  UEs on the y = +4 sidewalk; in that seed one UE carried every event. So, without adding
+  blockers, the UE mix moved to the blockable side: **8 UEs, 6 on y = +4, 2 on y = −4**
+  (`n_ue_plus = 6`), n_bus = 6 + 2 trucks:
+
+  | seed (10 s) | SNR-drop steps | events / mean dur. | beam changes | LOS-lost steps | ms/step |
+  |---|---|---|---|---|---|
+  | 0 | 7.9 % | 5 / 1260 ms (max 2730) | 0.78 /s per UE | 39.9 % | 596 |
+  | 1 | 0.04 % | 1 / 30 ms | 0.65 /s per UE | 0.0 % | 562 |
+
+  Seed 1 is real, not a bug: all +y UEs stay at x < −11 and all +lane blockers start at
+  x > −3 moving +x, so none crosses a LOS path within 10 s. A 10 s seed is too short to
+  estimate the rate (a 60 s run has each blocker cross the street ~3.5×). A geometric
+  LOS proxy (a +lane blocker covering the point where the gNB→UE ray crosses the lane),
+  calibrated on the ray-traced runs above (SNR-drop ≈ 0.31 × proxy), gives for the
+  **60 s runs of the plan: ~5.5 % SNR-drop (train, per-seed 4.1–6.0 %), ~6 % (val /
+  test-seen / test-cars), ~5.7 % (etoile)**: in the 5–10 % target.
+  10 s pre-flight runs in each scene (seeds 900–902, outside the plan): canyon 4.6 %,
+  cars 5.5 %, etoile 16.0 % SNR-drop.
+
+  **Chosen: n_bus = 6 + 2 trucks, 8 UEs with n_ue_plus = 6** (`beam/colab/run_plan.py`).
+  ~5× more UE-steps lose LOS than drop SNR in the canyon: reflections often keep the
+  SNR within 10 dB. In the open etoile plaza almost every LOS loss is an SNR drop.
+  8 UEs cost ~1.35× the 4-UE time per step (≈ 560–600 vs 420 ms).
 
 Moving objects by reassigning `position` (rather than reloading the scene) is the cheap
 path: the acceleration structure is updated in place.
@@ -165,17 +202,17 @@ path: the acceleration structure is updated in place.
 - **One ray-trace call per time step** covers *all* UEs at once (each UE is a Receiver),
   so cost scales with time steps and scene complexity, not strongly with UE count.
 
-**Split plan (sizes are targets for the full run, confirmed against the pilot in §8):**
+**Split plan (`beam/colab/run_plan.py::PLAN`):**
 
 | Split | Scene (geometry) | Runs × UEs × duration | Purpose |
 |---|---|---|---|
-| train | simple_street_canyon | 10 × 4 × 60 s | fit the predictor |
-| val | simple_street_canyon | 3 × 4 × 60 s | tune / early-stop |
-| test (seen) | simple_street_canyon | 3 × 4 × 60 s | in-distribution test |
-| test (unseen) | canyon_with_cars / etoile | 3 × 4 × 60 s | **generalization** |
+| train | simple_street_canyon | 10 × 8 × 60 s | fit the predictor |
+| val | simple_street_canyon | 3 × 8 × 60 s | tune / early-stop |
+| test (seen) | simple_street_canyon | 3 × 8 × 60 s | in-distribution test |
+| test (unseen) | canyon_with_cars, etoile | 3 + 3 × 8 × 60 s | **generalization** |
 
-Each *run* has its own seed → distinct UE trajectories and bus phases. ~19 runs ×
-6000 steps = ~114k ray-trace calls for the full dataset.
+Each *run* has its own seed → distinct UE trajectories and bus phases. 22 runs ×
+6000 steps = 132k ray-trace calls for the full dataset.
 
 **The split is by whole simulation run (disjoint seeds), never by random time steps.**
 Consecutive 10 ms samples within a run are almost identical (a UE moves ≤2 cm, the best
@@ -223,9 +260,14 @@ are derived by shifting:
   - `W = 200 ms` trailing median is robust to a single-step fade spike and to the slow
     drift of SNR as the UE walks; it is strictly causal so it never peeks at the drop.
   - The first `< 5` samples of a run have no baseline and are labelled 0.
-  - Caveat: a *permanent* drop of more than X (e.g. a UE walking into a deep-NLOS
-    area) keeps the label on until the SNR comes back; we check the longest events in
-    the sweep for such latching.
+  - The hold is bounded: after **3 s** of continuous label (`max_hold_ms`, ~2× the
+    longest bus/truck blockage) R re-baselines to the median of all samples in the
+    window, i.e. the new level. A *permanent* drop of more than X (a UE walking into
+    deep NLOS) is therefore flagged for 3 s, not for the rest of the run.
+  - Unit tests (`beam/tests/test_dataset.py`): 1.5 s step drop → labelled exactly
+    1.5 s; 50 ms dip → 50 ms; drop before a baseline exists → 0, drop right after → full;
+    permanent drop → 3 s; 2 dB fading noise → never; labels and the SSB input view at t
+    do not change when the future (> t) is scrambled; `horizon_label[t] = x[t+h]`.
   - Why X = 10 dB: a 28 GHz LOS→NLOS transition costs 15–30 dB, so 10 dB captures
     genuine blockages while staying above small-scale fading (a few dB).
 
@@ -253,7 +295,8 @@ appends are cheap.
 ```
 <split>.h5
 ├─ attrs: freq_hz, n_az, n_el, n_beam, dt_ms, scene, tx_pos, p_tx_dbm, n0_dbm,
-│         sionna_rt_version, git_commit, created_utc
+│         sionna_rt_version, git_commit, created_utc, max_depth, gen_seconds,
+│         ms_per_step_steady, mitsuba_variant
 └─ run_000/ … run_NNN/
      ├─ attrs: seed, n_ue, n_bus, n_truck, n_blocker, duration_s, ue_class[], blocker_kind[]
      ├─ time_s        [T]            float32
@@ -265,9 +308,9 @@ appends are cheap.
      └─ los_blocked   [T, N_UE]      uint8     # 1 = LOS occluded
 ```
 
-**Size estimate:** the feature `beam_snr_db` dominates: `T·N_UE·64·4 B`. Full dataset
-≈ 19 runs × 6000 steps × 4 UE × 64 × 4 B ≈ **120 MB** for the beam gains (+ ~10 % for the
-rest) → **~130 MB total**. Tiny; the cost is compute, not storage. Raw data is gitignored
+**Size (measured, gzip):** 1.82 MB per 1000 steps with 8 UEs → ~10.9 MB per 60 s run →
+~240 MB for the 22 runs, ~480 MB on Drive (per-run files + merged split files). Tiny;
+the cost is compute, not storage. Raw data is gitignored
 (`beam/data/datasets/`, `*.h5`); only code, this doc, configs and small figures are
 committed.
 
@@ -275,7 +318,8 @@ committed.
 `np.random.default_rng(seed)`, which fixes UE start positions, speeds, directions and bus
 start phases. Sionna's `PathSolver(seed=…)` is also fixed. Seeds are recorded per run in
 the HDF5 attrs, so any run is exactly reproducible. Split seed ranges are disjoint
-(train 0–9, val 100–102, test-seen 200–202, test-unseen 300–302).
+(train 0–9, val 100–102, test-seen 200–202, test-cars 300–302, test-etoile 400–402);
+`beam/colab/run_plan.py::check_disjoint` asserts it before any run is generated.
 
 ---
 
@@ -286,15 +330,29 @@ on this CPU: **~0.33–0.40 s per solver call** (4 UEs + 2 buses, max_depth 3) �
 test's 1.9 s was almost all one-time Dr.Jit JIT warmup. So the pilot is **~6–7 min**, well
 under the 20-min threshold.
 
-Extrapolating to the full ~114k calls → **~11 CPU-hours** at max_depth 3 (~16 h at depth
-5), which is impractical on this laptop (no NVIDIA GPU; Intel Iris Xe is not supported by
+**Full plan, measured in the local dry run** (`run_plan.py`, 2 s, 1 seed per split,
+8 UEs + 8 blockers): 518–590 ms/step canyon, 616 cars, 804 etoile → 132k steps ≈
+**22 CPU-hours** at max_depth 3, which is impractical on this laptop (no NVIDIA GPU; Intel Iris Xe is not supported by
 Dr.Jit CUDA). Plan:
 - **Local (this CPU):** the pilot, all code/debugging, the sanity-check figures, and the
   design of the generator. Keep `max_depth` modest (3–5) and reuse one solver.
 - **Cloud (Colab / Kaggle, NVIDIA GPU):** the full dataset generation. Sionna RT on a GPU
-  (CUDA Dr.Jit backend) is ~10–100× faster, turning tens of CPU-hours into ~1–2 GPU-hours.
-  The same `beam/data/generate_dataset.py` runs there unchanged (variant auto-selects CUDA
-  when a GPU is present); we sync the resulting `.h5` files back.
-
-The final local-vs-cloud recommendation and the measured numbers are in the step-1.2
-report.
+  (CUDA Dr.Jit backend) is expected to be ~10–100× faster (not yet measured here) →
+  ~0.2–2.2 GPU-hours plus ~22 × (scene load + JIT warm-up). The same
+  `beam/data/generate_dataset.py` runs there unchanged (`--variant auto`:
+  `cuda_ad_mono_polarized` when a GPU initialises, else `llvm_ad_mono_polarized`; printed
+  and stored as the `mitsuba_variant` attr; the notebook's benchmark cell fails if a GPU is
+  visible but CUDA was not used and projects the plan's hours), driven by `beam/colab/run_plan.py`: each run is saved to Drive as soon
+  as it is done and existing runs are skipped (resume tested locally by killing a run
+  mid-way: the 2 saved runs were skipped, the interrupted one was regenerated, nothing
+  duplicated).
+- **Determinism:** the same seed gives identical positions, best beams, LOS flags and
+  SNR-drop labels, but the multithreaded Dr.Jit backend sums floats in a varying order
+  (bit-identical with one thread, ~3.5× slower; GPU atomics are expected to behave the
+  same way). In the canyon and cars scenes that moves SNRs by < 0.002 dB. In etoile's
+  complex geometry a ray near an edge occasionally finds a weak path in one run and not
+  the other: best-beam SNR differs by up to 0.12 dB and a few weak beams by several dB
+  (99th percentile 0.0015 dB). The determinism check (`preflight_data.py --same`)
+  therefore requires: discrete outputs and SNR-drop labels identical, the 99th
+  percentile of per-beam SNR differences ≤ 0.01 dB, best-beam SNR differences ≤ 0.5 dB.
+  All three scenes pass.

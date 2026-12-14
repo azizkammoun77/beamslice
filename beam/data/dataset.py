@@ -41,7 +41,7 @@ def load_run(h5path, run="run_000"):
 # PRIMARY blockage label: SNR drop vs a precise recent reference
 # --------------------------------------------------------------------------- #
 def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
-                      min_history=5):
+                      min_history=5, max_hold_ms=3000.0):
     """Binary blockage label from the best-achievable SNR, held over the whole drop.
 
     Reference R(t) = MEDIAN of best_snr over the UNBLOCKED samples (label 0) of the
@@ -55,6 +55,11 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
     If fewer than `min_history` unblocked samples are in the window, R is held from
     the previous step; before any baseline exists (start of run) the label is 0.
 
+    The hold is bounded: after `max_hold_ms` of continuous label (default 3 s, ~2x the
+    longest bus/truck blockage) R is re-baselined to the median of ALL samples in the
+    window, i.e. the new level, so a permanent drop (UE walks into deep NLOS) is not
+    flagged forever. Set max_hold_ms=None to disable.
+
     best_snr_db is the SNR of the best beam in the codebook at each step (= the
     dataset's `snr_db`), i.e. degradation of the *link itself*, not of a stale beam.
 
@@ -67,15 +72,20 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
     T, U = x.shape
     w = max(1, int(round(ref_window_ms / dt_ms)))
     out = np.zeros((T, U), dtype=np.uint8)
+    max_hold = None if max_hold_ms is None else max(1, int(round(max_hold_ms / dt_ms)))
     ref = np.full(U, np.nan)                   # held reference per UE
+    run = np.zeros(U, dtype=np.int64)          # consecutive labelled steps before t
     for t in range(T):
         lo = max(0, t - w)
         for u in range(U):
             clean = x[lo:t, u][out[lo:t, u] == 0]
-            if clean.size >= min_history:
+            if max_hold is not None and run[u] >= max_hold:
+                ref[u] = np.median(x[lo:t, u])  # hold expired: re-baseline to new level
+            elif clean.size >= min_history:
                 ref[u] = np.median(clean)
             if not np.isnan(ref[u]):
                 out[t, u] = x[t, u] < ref[u] - drop_db
+            run[u] = run[u] + 1 if out[t, u] else 0
     return out[:, 0] if single else out
 
 

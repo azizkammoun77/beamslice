@@ -16,13 +16,15 @@ n_el: 8
 n_ue: 4
 ue_x_range: [-85.0, 85.0]     # along the street (scene x in [-94, 92], gNB at x=0)
 sidewalk_y: 4.0               # +/- sidewalk offset from centre
+# n_ue_plus: (unset)          # UEs on the +y sidewalk (first n); unset = alternate in pairs
+# sidewalk_y_neg: (unset)     # y of the -y sidewalk; unset = -sidewalk_y
 ue_height: 1.5
 speed_robot: [1.0, 2.0]       # m/s (URLLC robots)
 speed_ped: [1.2, 1.6]         # m/s (eMBB pedestrians, ~1.4)
 
 # --- blockers: buses (3.4 m) and optional trucks (4 m, taller) ---
 n_bus: 2
-bus_x_range: [-90.0, 90.0]    # full canyon
+bus_x_range: [-85.0, 85.0]    # bus centres; 12 m bus ends stay inside x in [-94, 92]
 bus_lane_y: 2.0               # driving lanes at +/- 2 m
 bus_speed: 10.0               # m/s
 bus_len: 12.0
@@ -40,6 +42,17 @@ truck_speed: 10.0
 duration_s: 10.0
 dt_ms: 10.0
 max_depth: 3
+
+# --- per-scene placement (applied after the keys above, before CLI overrides) ---
+# Checked by beam/tests/preflight_positions.py: every UE / blocker on free ground,
+# inside the scene, with the +y lane between the +y UEs and the gNB.
+scene_overrides:
+  simple_street_canyon_with_cars:
+    sidewalk_y_neg: -7.0        # parked cars occupy y in [-5.75, -4.0] at x~-30, 2, 30
+  etoile:                       # free strip y in [-12, 8] only for x in [-200, 40]:
+    tx_pos: [-60.0, -8.0, 10.0] # shift the street frame to that stretch
+    ue_x_range: [-145.0, 25.0]
+    bus_x_range: [-150.0, 30.0]
 
 # --- seed / output ---
 seed: 0

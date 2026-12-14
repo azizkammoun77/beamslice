@@ -9,5 +9,7 @@
 # Pinned to the versions validated by beam/smoke_test_sionna.py:
 #   sionna-rt 2.2.1 · mitsuba 3.9.1 · drjit 1.5.0
 sionna-rt==2.2.1
+mitsuba==3.9.1          # pinned explicitly so Colab cannot resolve a newer one
+drjit==1.5.0
 h5py            # dataset storage (HDF5)
 pyyaml          # dataset config files

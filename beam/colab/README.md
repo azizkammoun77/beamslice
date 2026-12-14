@@ -1,7 +1,7 @@
 # Colab: full dataset generation (GPU)
 
-The phase-1 dataset (~114k ray-trace calls) is ~11 CPU-hours on the laptop but ~1–2 h on
-a free Colab GPU. This folder holds the notebook that does it; the laptop is only for the
+The phase-1 dataset (132k ray-trace calls, 22 runs × 60 s × 8 UEs) is ~22 CPU-hours on the
+laptop; a Colab GPU is expected to be ~10–100× faster. This folder holds the notebook that does it; the laptop is only for the
 pilot, debugging and sanity figures (see `docs/phase1-data.md` §8).
 
 ## Run it
@@ -12,24 +12,29 @@ pilot, debugging and sanity figures (see `docs/phase1-data.md` §8).
 3. Run the cells top to bottom. They:
    - check the GPU,
    - clone this repo (public — no token),
-   - install `sionna-rt` from `beam/requirements-sionna.txt` (same pins as the laptop),
+   - install `beam/requirements-sionna.txt` and assert sionna-rt 2.2.1 · mitsuba 3.9.1 ·
+     drjit 1.5.0,
    - mount Google Drive and write the `.h5` files to
      `MyDrive/beamslice/datasets/`,
-   - generate every run in the plan, and print a blockage sanity check.
+   - **benchmark** one 2 s run: prints the Mitsuba variant (CUDA on a GPU, else CPU),
+     the ms/step and the projected hours for the full plan,
+   - generate every run of `beam/colab/run_plan.py::PLAN` (each saved to Drive as soon as
+     it is done) and run the data sanity check (`beam/tests/preflight_data.py`).
 
-The same `beam/data/generate_dataset.py` runs unchanged — on a GPU runtime Dr.Jit picks
-the CUDA backend automatically.
+The same `beam/data/generate_dataset.py` runs unchanged: `--variant auto` (default) sets
+Mitsuba to `cuda_ad_mono_polarized` when a GPU initialises, else `llvm_ad_mono_polarized`
+(CPU), prints which one, and records it in the HDF5 attrs (`mitsuba_variant`).
 
-## Before a real full run — set two things in cell 5
+## Settings
 
-- `N_BUS`, `N_TRUCK`: the blocker density the **blocker sweep** picks for ~5–10 %
-  SNR-drop events (the sweep is still pending; the notebook ships with a placeholder
-  `4 bus + 2 truck`).
-- `DURATION`: 60 s per run for the full dataset (the pilot used 10 s).
+The plan, the density (`SETTINGS`: 6 bus + 2 truck, 8 UEs with 6 on the blockable +y
+sidewalk) and `DURATION` (60 s) live in `beam/colab/run_plan.py`, the same code the local
+dry run used (`python beam/colab/run_plan.py --out-dir /tmp/dry --duration 2
+--seeds-per-split 1`). See `docs/phase1-data.md` §4 for the blocker sweep.
 
 ## Output
 
-One `.h5` per split, one HDF5 group per seed — splits are **by whole run / disjoint
+`runs/<split>/run_<seed>.h5` (one file per run) and one merged `.h5` per split, one HDF5 group per seed — splits are **by whole run / disjoint
 seed**, never by random time steps (consecutive 10 ms samples are near-duplicates):
 
 | file | scene | seeds |
@@ -40,8 +45,9 @@ seed**, never by random time steps (consecutive 10 ms samples are near-duplicate
 | `test_cars.h5` | `simple_street_canyon_with_cars` (intermediate) | 300–302 |
 | `test_etoile.h5` | `etoile` (hard) | 400–402 |
 
-Generation is resumable: re-running skips any seed whose group already exists, so a
-disconnect just means rerunning the cell. Download the `.h5` files from Drive for the
+Generation is resumable: re-running skips any run whose `runs/<split>/run_<seed>.h5`
+exists (written atomically), so a disconnect — or a planned split over several
+sessions — just means running cells 1–5 and 7 again in a new session. Download the `.h5` files from Drive for the
 training venv (`~/venvs/ns3ml`); the model inputs and labels are derived from them by
 `beam/data/dataset.py`, so sweep period / blockage threshold / horizon can change without
 regenerating.
