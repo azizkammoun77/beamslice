@@ -42,15 +42,21 @@ def load_run(h5path, run="run_000"):
 # --------------------------------------------------------------------------- #
 def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
                       min_history=5):
-    """Binary blockage label from the best-achievable SNR.
+    """Binary blockage label from the best-achievable SNR, held over the whole drop.
 
-    Reference R(t) = MEDIAN of best_snr over the strictly-causal trailing window
-    [t - ref_window, t) (the `ref_window_ms` of samples immediately BEFORE t, not
-    including t). blockage[t] = 1 iff best_snr[t] < R(t) - drop_db.
+    Reference R(t) = MEDIAN of best_snr over the UNBLOCKED samples (label 0) of the
+    strictly-causal trailing window [t - ref_window, t) (not including t).
+    blockage[t] = 1 iff best_snr[t] < R(t) - drop_db.
+
+    While a drop is in progress the window fills with blocked samples, which are
+    excluded, so R stays at its PRE-DROP value until the SNR recovers to within
+    drop_db of it. The label therefore covers the whole blockage, not just its first
+    ~W/2 (a plain trailing median adapts to the dropped level after ~100 ms).
+    If fewer than `min_history` unblocked samples are in the window, R is held from
+    the previous step; before any baseline exists (start of run) the label is 0.
 
     best_snr_db is the SNR of the best beam in the codebook at each step (= the
     dataset's `snr_db`), i.e. degradation of the *link itself*, not of a stale beam.
-    Steps with fewer than `min_history` prior samples get label 0 (no baseline yet).
 
     Shapes: best_snr_db [T] or [T, U] -> same-shaped uint8 label.
     """
@@ -61,12 +67,15 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
     T, U = x.shape
     w = max(1, int(round(ref_window_ms / dt_ms)))
     out = np.zeros((T, U), dtype=np.uint8)
+    ref = np.full(U, np.nan)                   # held reference per UE
     for t in range(T):
         lo = max(0, t - w)
-        if t - lo < min_history:
-            continue
-        ref = np.median(x[lo:t], axis=0)       # [U], window strictly before t
-        out[t] = (x[t] < ref - drop_db).astype(np.uint8)
+        for u in range(U):
+            clean = x[lo:t, u][out[lo:t, u] == 0]
+            if clean.size >= min_history:
+                ref[u] = np.median(clean)
+            if not np.isnan(ref[u]):
+                out[t, u] = x[t, u] < ref[u] - drop_db
     return out[:, 0] if single else out
 
 

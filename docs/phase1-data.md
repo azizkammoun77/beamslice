@@ -109,9 +109,10 @@ Matching `docs/scenario.md`:
 - **Pedestrians (eMBB):** ~1.4 m/s, sidewalks.
 - (Static mMTC sensors are not needed for *beam* prediction; omitted here.)
 
-Each UE gets a trajectory: a start position on a sidewalk (x random in `[5, 180]`,
-y = ±4, z = 1.5 m), a near-constant along-street velocity (speed sampled per class,
-direction ±x), and **specular reflection at the street ends** so it stays in-scene.
+Each UE gets a trajectory: a start position on a sidewalk (x random in `[-85, 85]`,
+i.e. inside the canyon, whose x extent is ≈ [−94, 92] with the gNB at x = 0;
+y = ±4 with UEs split across both sidewalks, z = 1.5 m), a near-constant along-street
+velocity (speed sampled per class, direction ±x), and **specular reflection at the street ends** so it stays in-scene.
 Small per-step lateral jitter (σ = 0.1 m) adds realism without leaving the sidewalk.
 Positions are advanced by `Δt` each step: `p ← p + v·Δt`.
 
@@ -134,8 +135,19 @@ Positions are advanced by `Δt` each step: `p ← p + v·Δt`.
   corridor (far UEs whose ray clears a 3.4 m bus can still be blocked by a 4 m truck).
   The generator takes a list of blocker *specs* (`make_blockers`); `--n-bus` and
   `--n-truck` set how many of each, all placed on the ground (`z = height/2`) in the
-  driving lane. A blocker **sweep** over `n_bus ∈ {2,4,6}` plus 1–2 trucks picks the
-  density that yields ~5–10 % SNR-drop events (see §8); its results are pending.
+  driving lane. A blocker **sweep** picks the density for the full run, aiming at
+  ~5–10 % SNR-drop steps. Measured locally (10 s, seed 0, 4 UEs, +2 trucks, §6 label):
+
+  | n_bus | SNR-drop steps | events / mean dur. | beam changes | LOS-lost steps |
+  |---|---|---|---|---|
+  | 4 | 2.1 % | 2 / 425 ms | 1.0 /s per UE | 11.3 % |
+  | 6 | 2.7 % | 3 / 357 ms | 1.3 /s per UE | 11.5 % |
+
+  **Chosen: n_bus = 6 + 2 trucks**, the closer of the two, though still below target.
+  The gNB is at y = −8, so only blockers in the y = +2 lane can occlude, and only for
+  UEs on the y = +4 sidewalk. In this seed one UE carries every event (8.5 % / 10.7 % of
+  its steps). LOS loss is about 4× more frequent than SNR drop (`los_only` ≈ 9 % of
+  UE-steps), because canyon reflections often keep the SNR within 10 dB.
 
 Moving objects by reassigning `position` (rather than reloading the scene) is the cheap
 path: the acceleration structure is updated in place.
@@ -190,10 +202,20 @@ are derived by shifting:
   outage worth predicting. Precise definition:
 
   ```
-  R(t)        = median of best-beam SNR over the strictly-causal window [t − W, t)
-                (the W = 200 ms of samples immediately BEFORE t, not including t)
+  R(t)        = median of best-beam SNR over the UNBLOCKED samples (blockage = 0)
+                of the strictly-causal window [t − W, t)
+                (the W = 200 ms of samples immediately BEFORE t, not including t);
+                if that window holds < 5 unblocked samples, R(t) = R(t − 1) (held)
   blockage(t) = 1   iff   best_snr(t) < R(t) − X,   X = 10 dB
   ```
+
+  - **The pre-drop reference is held for the whole drop.** Blocked samples are
+    excluded from the median, so once a drop starts R stays at its pre-drop value and
+    the label stays 1 until the SNR recovers to within X of it. A plain trailing median
+    over all samples does not do this: after ~W/2 = 100 ms of a drop, the median has
+    itself fallen to the dropped level and the label switches off. On the pilot
+    geometry, a 1.49 s LOS loss (55 dB drop) was labelled for only 110 ms that way;
+    with the held reference it is labelled for 1.40 s.
 
   - The reference is the **best achievable SNR** (max over the codebook = `snr_db`),
     not the stale serving beam, so the label flags degradation of the *link itself*,
@@ -201,6 +223,9 @@ are derived by shifting:
   - `W = 200 ms` trailing median is robust to a single-step fade spike and to the slow
     drift of SNR as the UE walks; it is strictly causal so it never peeks at the drop.
   - The first `< 5` samples of a run have no baseline and are labelled 0.
+  - Caveat: a *permanent* drop of more than X (e.g. a UE walking into a deep-NLOS
+    area) keeps the label on until the SNR comes back; we check the longest events in
+    the sweep for such latching.
   - Why X = 10 dB: a 28 GHz LOS→NLOS transition costs 15–30 dB, so 10 dB captures
     genuine blockages while staying above small-scale fading (a few dB).
 

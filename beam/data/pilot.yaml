@@ -14,7 +14,7 @@ n_el: 8
 
 # --- UEs ---
 n_ue: 4
-ue_x_range: [5.0, 180.0]      # along the street
+ue_x_range: [-85.0, 85.0]     # along the street (scene x in [-94, 92], gNB at x=0)
 sidewalk_y: 4.0               # +/- sidewalk offset from centre
 ue_height: 1.5
 speed_robot: [1.0, 2.0]       # m/s (URLLC robots)
