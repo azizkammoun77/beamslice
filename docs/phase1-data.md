@@ -345,7 +345,10 @@ Dr.Jit CUDA). Plan:
   visible but CUDA was not used and projects the plan's hours), driven by `beam/colab/run_plan.py`: each run is saved to Drive as soon
   as it is done and existing runs are skipped (resume tested locally by killing a run
   mid-way: the 2 saved runs were skipped, the interrupted one was regenerated, nothing
-  duplicated).
+  duplicated). Train was generated on Colab; the other splits run headless on Kaggle
+  (`beam/kaggle/generate_remaining.ipynb`, same `run_plan.py` code path, time-budgeted
+  so a version never hits Kaggle's 12 h kill). `run_plan.py --merge-from` builds the
+  split files from runs downloaded from both, checking each run's seed and scene.
 - **Determinism:** the same seed gives identical positions, best beams, LOS flags and
   SNR-drop labels, but the multithreaded Dr.Jit backend sums floats in a varying order
   (bit-identical with one thread, ~3.5× slower; GPU atomics are expected to behave the

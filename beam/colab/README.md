@@ -51,3 +51,10 @@ sessions — just means running cells 1–5 and 7 again in a new session. Downlo
 training venv (`~/venvs/ns3ml`); the model inputs and labels are derived from them by
 `beam/data/dataset.py`, so sweep period / blockage threshold / horizon can change without
 regenerating.
+
+## Out of Colab GPU quota? Finish on Kaggle
+
+`beam/kaggle/generate_remaining.ipynb` runs the same plan headless on a Kaggle GPU and
+writes the same `runs/<split>/run_<seed>.h5` files. `beam/kaggle/README.md` has the steps
+and the command that merges runs downloaded from Drive and from Kaggle into the split
+files.

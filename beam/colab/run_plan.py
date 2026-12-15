@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Full-dataset run plan + resumable generation (used by generate_full_dataset.ipynb).
+"""Full-dataset run plan + resumable generation (Colab and Kaggle notebooks).
 
-Kept as a module so the Colab notebook and the local dry run execute the same code:
+Kept as a module so the Colab notebook (beam/colab/generate_full_dataset.ipynb), the
+Kaggle notebook (beam/kaggle/generate_remaining.ipynb) and the local dry run execute the
+same code:
 
     python beam/colab/run_plan.py --out-dir /tmp/dry --duration 2 --seeds-per-split 1
+    # merge runs downloaded from several places (Drive, Kaggle) into split files:
+    python beam/colab/run_plan.py --out-dir data/raw/beam/full \
+        --merge-from ~/Downloads/drive_datasets ~/Downloads/kaggle_output
 
 Layout under OUT_DIR (Google Drive on Colab):
     runs/<split>/run_<seed>.h5   one file per run, written as soon as the run is done
@@ -12,15 +17,19 @@ Layout under OUT_DIR (Google Drive on Colab):
                                  file that a resume would mistake for a finished run)
     <split>.h5                   merged split file (one group run_<seed> per run),
                                  rebuilt from runs/ by merge_splits(); idempotent.
-Re-running skips every run whose runs/<split>/run_<seed>.h5 already exists, so the plan
-can be spread over several sessions: run generate() until the session ends, start a new
-one, run it again; status() shows what is done. Merging only happens for complete splits.
+Re-running skips every run whose runs/<split>/run_<seed>.h5 already exists (in OUT_DIR or
+in any extra root, e.g. an attached Kaggle input dataset), so the plan can be spread over
+several sessions and platforms; status() shows what is done. With a deadline, generate()
+does not start a run it cannot finish in time. Merging only happens for complete splits;
+it searches every given root for <split>/run_<seed>.h5 (any depth) and checks each run's
+seed/scene attrs against the plan.
 
 GPU: each run picks the Mitsuba variant itself (generate_dataset.py --variant auto:
 cuda_ad_mono_polarized if a GPU initialises, else llvm_ad_mono_polarized) and prints it;
 benchmark() refuses to continue if a GPU is visible but the CUDA variant was not used.
 """
 import argparse
+import glob
 import os
 import shutil
 import subprocess
@@ -66,6 +75,32 @@ def run_path(out_dir, split, seed):
     return os.path.join(out_dir, "runs", split, f"run_{seed:03d}.h5")
 
 
+def find_run(roots, split, seed):
+    """All existing copies of a finished run under `roots` (in root order).
+
+    Looks for <root>/runs/<split>/run_<seed>.h5 first, then <split>/run_<seed>.h5 at any
+    depth (downloads and Kaggle input datasets may add or drop folder levels).
+    """
+    name = f"run_{seed:03d}.h5"
+    found = []
+    for root in roots:
+        direct = run_path(root, split, seed)
+        hits = [direct] if os.path.isfile(direct) else sorted(
+            glob.glob(os.path.join(glob.escape(root), "**", split, name), recursive=True))
+        found += [h for h in hits if h not in found]
+    return found
+
+
+def select_plan(splits=None, plan=PLAN):
+    """The plan restricted to `splits` (names as in PLAN; None = all)."""
+    if splits is None:
+        return list(plan)
+    known = [sp for sp, _, _ in plan]
+    unknown = [s for s in splits if s not in known]
+    assert not unknown, f"unknown split(s) {unknown}; known: {known}"
+    return [e for e in plan if e[0] in splits]
+
+
 def _run_generator(scene, seed, duration, out, settings, config, variant, python, log):
     """Run generate_dataset.py once, streaming its output (a notebook cell does not show
     a child's raw stdout otherwise). Returns the wall time in seconds."""
@@ -94,11 +129,11 @@ def gpu_visible():
     return r.returncode == 0 and "GPU" in r.stdout
 
 
-def status(out_dir, plan=PLAN, log=print):
-    """Done / remaining runs per split (for spreading the plan over several sessions)."""
+def status(out_dir, plan=PLAN, extra_roots=(), log=print):
+    """Done / remaining runs per split, looking in out_dir and extra_roots."""
     remaining = []
     for split, scene, seeds in plan:
-        todo = [s for s in seeds if not os.path.exists(run_path(out_dir, split, s))]
+        todo = [s for s in seeds if not find_run([out_dir, *extra_roots], split, s)]
         remaining += [(split, scene, s) for s in todo]
         log(f"  {split:12s} {len(seeds) - len(todo):2d}/{len(seeds)} done"
             + (f"  (todo: seeds {todo})" if todo else ""))
@@ -154,16 +189,29 @@ def benchmark(out_dir=None, plan=PLAN, duration=2.0, full_duration=DURATION,
 
 def generate(out_dir, plan=PLAN, duration=DURATION, settings=SETTINGS, config=CONFIG,
              tmp_dir="/tmp/beamslice_runs", variant="auto", python=sys.executable,
-             log=print):
-    """Generate every missing run; each lands in out_dir as soon as it is done."""
+             skip_roots=(), deadline=None, log=print):
+    """Generate every missing run; each lands in out_dir as soon as it is done.
+
+    skip_roots: extra places where finished runs may already exist (not written to).
+    deadline: epoch seconds; a run is not started if 1.25x the slowest run so far (scaled
+    by SCENE_COST) would end after it. Returns 'done' or 'stopped (deadline)'.
+    """
     check_disjoint(plan)
     os.makedirs(tmp_dir, exist_ok=True)
+    per_unit = None                     # slowest seconds per unit of SCENE_COST so far
     for split, scene, seeds in plan:
         for seed in seeds:
-            final = run_path(out_dir, split, seed)
-            if os.path.exists(final):
-                log(f"skip  {split}/run_{seed:03d} (exists)")
+            have = find_run([out_dir, *skip_roots], split, seed)
+            if have:
+                log(f"skip  {split}/run_{seed:03d} (exists: {have[0]})")
                 continue
+            if deadline is not None and per_unit is not None:
+                need = 1.25 * per_unit * SCENE_COST[scene]
+                if time.time() + need > deadline:
+                    log(f"stop  {split}/run_{seed:03d} not started: needs ~{need / 60:.0f} min,"
+                        f" {max(0, deadline - time.time()) / 60:.0f} min left in the budget")
+                    return "stopped (deadline)"
+            final = run_path(out_dir, split, seed)
             os.makedirs(os.path.dirname(final), exist_ok=True)
             tmp = os.path.join(tmp_dir, f"{split}_run_{seed:03d}.h5")
             t0 = time.time()
@@ -172,28 +220,51 @@ def generate(out_dir, plan=PLAN, duration=DURATION, settings=SETTINGS, config=CO
             shutil.copyfile(tmp, final + ".part")
             os.replace(final + ".part", final)          # atomic: run is now "done"
             os.remove(tmp)
-            log(f"   saved {final}  ({time.time() - t0:.0f} s)")
+            took = time.time() - t0
+            per_unit = max(per_unit or 0.0, took / SCENE_COST[scene])
+            log(f"   saved {final}  ({took:.0f} s)")
+    return "done"
 
 
-def merge_splits(out_dir, plan=PLAN, log=print):
-    """(Re)build <split>.h5 from runs/<split>/*.h5; only complete splits are merged."""
+def merge_splits(out_dir, plan=PLAN, roots=None, log=print):
+    """(Re)build out_dir/<split>.h5 for every complete split.
+
+    Runs are looked up in `roots` (default: [out_dir]) with find_run, so runs downloaded
+    from Drive and from Kaggle can be merged together. If a run exists in several roots,
+    the first root wins (reported). Each run's seed and scene attrs must match the plan.
+    Returns the list of merged split files.
+    """
     import h5py
-    for split, _, seeds in plan:
-        paths = [run_path(out_dir, split, s) for s in seeds]
-        missing = [p for p in paths if not os.path.exists(p)]
+    roots = [out_dir] if roots is None else list(roots)
+    merged = []
+    for split, scene, seeds in plan:
+        found = {s: find_run(roots, split, s) for s in seeds}
+        missing = [s for s, f in found.items() if not f]
         if missing:
-            log(f"merge {split}: {len(missing)} run(s) missing, skipped")
+            log(f"merge {split}: missing seeds {missing}, skipped")
             continue
+        for s, f in found.items():
+            if len(f) > 1:
+                log(f"merge {split}: run_{s:03d} in {len(f)} places, using {f[0]}")
+        os.makedirs(out_dir, exist_ok=True)
         dst_path = os.path.join(out_dir, f"{split}.h5")
         part = dst_path + ".part"
         with h5py.File(part, "w") as dst:
-            for seed, p in zip(seeds, paths):
-                with h5py.File(p, "r") as src:
+            for seed in seeds:
+                with h5py.File(found[seed][0], "r") as src:
+                    got = (int(src["run_000"].attrs["seed"]), str(src.attrs["scene"]))
+                    if got != (seed, scene):
+                        dst.close()
+                        os.remove(part)
+                        raise ValueError(f"{found[seed][0]}: seed/scene {got} != plan "
+                                         f"{(seed, scene)}")
                     if not dst.attrs:
                         dst.attrs.update(dict(src.attrs))
                     src.copy("run_000", dst, name=f"run_{seed:03d}")
         os.replace(part, dst_path)
+        merged.append(dst_path)
         log(f"merge {split}: {len(seeds)} runs -> {dst_path}")
+    return merged
 
 
 def main():
@@ -206,12 +277,21 @@ def main():
     ap.add_argument("--variant", choices=["auto", "cuda", "llvm"], default="auto")
     ap.add_argument("--benchmark", action="store_true",
                     help="only run the 2 s benchmark and print the projection")
+    ap.add_argument("--splits", nargs="+", default=None, help="only these splits")
+    ap.add_argument("--merge-from", nargs="+", default=None, metavar="DIR",
+                    help="only merge: build OUT_DIR/<split>.h5 from runs found in DIRs")
     args = ap.parse_args()
-    plan = PLAN if args.seeds_per_split is None else \
-        [(sp, sc, se[: args.seeds_per_split]) for sp, sc, se in PLAN]
+    plan = select_plan(args.splits)
+    if args.seeds_per_split is not None:
+        plan = [(sp, sc, se[: args.seeds_per_split]) for sp, sc, se in plan]
     n = check_disjoint(PLAN)
     assert BENCH_SEED not in {s for _, _, seeds in PLAN for s in seeds}
     print(f"plan: {n} runs total, seeds disjoint across splits: OK")
+    if args.merge_from:
+        roots = [os.path.expanduser(d) for d in args.merge_from]
+        status(args.out_dir, plan, extra_roots=roots)
+        merge_splits(args.out_dir, plan, roots=roots)
+        return
     if args.benchmark:
         benchmark(args.out_dir, PLAN, variant=args.variant, tmp_dir=args.tmp_dir)
         return
