@@ -308,7 +308,7 @@ appends are cheap.
      └─ los_blocked   [T, N_UE]      uint8     # 1 = LOS occluded
 ```
 
-**Size (measured, gzip):** 1.82 MB per 1000 steps with 8 UEs → ~10.9 MB per 60 s run →
+**Size (measured, gzip):** 1.82 MB per 1000 steps with 8 UEs → ~10.9 MB per 60 s run (measured: 10.5 MB, §9) →
 ~240 MB for the 22 runs, ~480 MB on Drive (per-run files + merged split files). Tiny;
 the cost is compute, not storage. Raw data is gitignored
 (`beam/data/datasets/`, `*.h5`); only code, this doc, configs and small figures are
@@ -337,7 +337,7 @@ Dr.Jit CUDA). Plan:
 - **Local (this CPU):** the pilot, all code/debugging, the sanity-check figures, and the
   design of the generator. Keep `max_depth` modest (3–5) and reuse one solver.
 - **Cloud (Colab / Kaggle, NVIDIA GPU):** the full dataset generation. Sionna RT on a GPU
-  (CUDA Dr.Jit backend) is expected to be ~10–100× faster (not yet measured here) →
+  (CUDA Dr.Jit backend) is expected to be ~10–100× faster (measured: ~4×, see §9) →
   ~0.2–2.2 GPU-hours plus ~22 × (scene load + JIT warm-up). The same
   `beam/data/generate_dataset.py` runs there unchanged (`--variant auto`:
   `cuda_ad_mono_polarized` when a GPU initialises, else `llvm_ad_mono_polarized`; printed
@@ -359,3 +359,47 @@ Dr.Jit CUDA). Plan:
   therefore requires: discrete outputs and SNR-drop labels identical, the 99th
   percentile of per-beam SNR differences ≤ 0.01 dB, best-beam SNR differences ≤ 0.5 dB.
   All three scenes pass.
+
+---
+
+## 9. Final dataset (generated 2026-12-15)
+
+All 22 runs generated on GPU (`cuda_ad_mono_polarized`, 129–147 ms/step steady, first
+run of each split — ~4× the local CPU, not 10–100×). Train on Colab; val and the three
+test splits on Kaggle (notebook `generate_remaining`, version 1). Merged locally with
+`run_plan.py --merge-from` into `data/raw/beam/full/<split>.h5` (gitignored); all five
+files PASS `preflight_data.py`. val run_100/101 existed on both Drive and Kaggle; the
+Kaggle copies were used.
+
+Each run: 60 s, dt 10 ms (6000 steps), 8 UEs (6 on y=+4, 2 on y=−4), 6 buses + 2 trucks.
+
+| split | scene | seeds | runs | UE-samples | SNR-drop | LOS-lost | drop events | mean / max event | P(LOS-lost \| drop) | P(drop \| LOS-lost) | beam changes | file |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| train | canyon | 0–9 | 10 | 480 000 | **9.1 %** | 26.1 % | 433 | 1010 / 3020 ms | 87 % | 30 % | 0.98 /s/UE | 105.4 MB |
+| val | canyon | 100–102 | 3 | 144 000 | **8.8 %** | 30.5 % | 146 | 872 / 2440 ms | 85 % | 25 % | 1.11 /s/UE | 31.6 MB |
+| test_seen | canyon | 200–202 | 3 | 144 000 | **8.2 %** | 30.3 % | 121 | 981 / 3000 ms | 85 % | 23 % | 1.02 /s/UE | 31.7 MB |
+| test_cars | canyon + cars | 300–302 | 3 | 144 000 | **6.7 %** | 28.7 % | 90 | 1067 / 3000 ms | 96 % | 22 % | 0.78 /s/UE | 31.8 MB |
+| test_etoile | etoile | 400–402 | 3 | 144 000 | **26.8 %** | 28.0 % | 310 | 1247 / 3000 ms | 90 % | 87 % | 1.23 /s/UE | 32.0 MB |
+
+SNR-drop = §6 label (`snr_drop_blockage`, 200 ms window, 10 dB); LOS-lost = `los_blocked`;
+an event is a maximal run of consecutive SNR-drop steps of one UE (bounded at ~3 s by
+`max_hold_ms`). Total 1.06 M UE-samples, 232 MB merged.
+
+**Backups of the raw runs** (the merged files can be rebuilt from either with
+`run_plan.py --merge-from`):
+- **Google Drive:** `MyDrive/beamslice/datasets/` — `runs/train/run_000…run_009.h5`
+  (Colab) plus the downloaded zips.
+- **Kaggle:** output of notebook `generate_remaining`, **version 1** —
+  `datasets/runs/{val,test_seen,test_cars,test_etoile}/`.
+
+**Etoile is a shifted label distribution, not just a shifted scene.** Etoile has few
+reflectors near the street, so once LOS is lost there is usually no reflected path within
+10 dB: SNR-drop ≈ LOS-lost (93.6 % per-sample agreement, P(drop | LOS-lost) 87 %), giving
+~27 % positives vs ~8 % in the canyon splits, where reflections keep 70–78 % of LOS-lost
+samples above the drop threshold. For phase 1.4:
+- report **prevalence-robust metrics** (PR-AUC with its prevalence baseline, balanced
+  accuracy / per-class recall, F1 at a threshold fixed on val) rather than raw accuracy,
+  and never compare etoile numbers to canyon numbers without the prevalence beside them;
+- **check conformal coverage under shift**: calibrate on val (canyon), then measure the
+  empirical coverage and set size separately on test_seen, test_cars and test_etoile;
+  report the gap, and if etoile under-covers, say so rather than recalibrating on test.
