@@ -13,11 +13,17 @@ Any config key can be overridden on the CLI, e.g. --duration-s 2 --n-ue 2.
 """
 import argparse
 import datetime as dt
+import json
 import subprocess
 import time
 
 import numpy as np
 import yaml
+
+try:
+    from scenes import procedural          # run as a script from beam/data
+except ImportError:                         # imported as beam.data.generate_dataset
+    from beam.data.scenes import procedural
 
 
 # --------------------------------------------------------------------------- #
@@ -144,12 +150,17 @@ NUMERIC_KEYS = ["freq_hz", "p_tx_dbm", "n0_dbm", "bus_speed", "duration_s", "dt_
 def load_config(path, overrides=None):
     """YAML base -> per-scene overrides (`scene_overrides[scene]`) -> explicit overrides.
 
+    A procedural scene (`gen_<scene_seed>`, beam/data/scenes/procedural.py) first gets its
+    placement keys (gNB, lanes, sidewalks, blocker sizes) from its scene seed.
+
     Explicit overrides (CLI / caller) always win over the per-scene placement.
     """
     with open(path) as f:
         cfg = yaml.safe_load(f)
     overrides = {k.replace("-", "_"): v for k, v in (overrides or {}).items() if v is not None}
     scene = overrides.get("scene", cfg["scene"])
+    if procedural.is_procedural(scene):       # gen_<seed>: placement from the scene seed
+        cfg.update(procedural.placement(scene))
     cfg.update((cfg.get("scene_overrides") or {}).get(scene, {}))
     cfg.update(overrides)
     # coerce numeric keys that YAML may read as strings (e.g. "28.0e9")
@@ -234,6 +245,11 @@ VARIANTS = {"cuda": "cuda_ad_mono_polarized", "llvm": "llvm_ad_mono_polarized"}
 WARMUP_STEPS = 20   # excluded from the steady-state ms/step (Dr.Jit JIT compilation)
 
 
+def scene_file(rt, name):
+    """XML of a built-in Sionna scene (`rt.scene.<name>`) or of a procedural one."""
+    return procedural.scene_xml(name) if procedural.is_procedural(name) else getattr(rt.scene, name)
+
+
 def pick_variant(pref="auto"):
     """Set the Mitsuba variant BEFORE sionna.rt is imported; return its name.
 
@@ -287,7 +303,7 @@ def main():
     W = dft_codebook(n_az, n_el)
 
     # ---- scene + arrays + gNB ----
-    scene = load_scene(getattr(rt.scene, cfg["scene"]))
+    scene = load_scene(scene_file(rt, cfg["scene"]))
     scene.frequency = cfg["freq_hz"]
     scene.tx_array = PlanarArray(num_rows=n_el, num_cols=n_az, pattern="iso", polarization="V")
     scene.rx_array = PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
@@ -380,6 +396,13 @@ def main():
                             gen_seconds=gen_s, ms_per_step_steady=steady_ms,
                             mitsuba_variant=variant))
         g = h.create_group("run_000")
+        # scene per run too: a split can mix scenes (procedural train_gen / val_gen)
+        g.attrs.update(dict(scene=cfg["scene"], tx_pos=tx_scene, sidewalk_y=cfg["sidewalk_y"],
+                            bus_lane_y=cfg["bus_lane_y"]))
+        if procedural.is_procedural(cfg["scene"]):
+            g.attrs["scene_params"] = json.dumps(procedural.sample_street(
+                procedural.scene_seed(cfg["scene"])))
+            g.attrs["scene_gen_version"] = procedural.GEN_VERSION
         g.attrs.update(dict(seed=cfg["seed"], n_ue=U, n_bus=cfg["n_bus"],
                             n_truck=n_truck, n_blocker=n_blk,
                             duration_s=cfg["duration_s"],

@@ -48,7 +48,10 @@ def check_file(path):
     import h5py
     errs, conf = [], np.zeros((2, 2), dtype=np.int64)
     with h5py.File(path, "r") as h:
-        missing = FILE_ATTRS - set(h.attrs)
+        # a merged split that mixes scenes (train_gen, val_gen) keeps scene / tx_pos per run
+        mixed = str(h.attrs.get("scene", "")).startswith("procedural")
+        missing = FILE_ATTRS - set(h.attrs) - ({"tx_pos"} if mixed else set())
+        run_attrs = RUN_ATTRS | ({"scene", "tx_pos"} if mixed else set())
         if missing:
             errs.append(f"file attrs missing {sorted(missing)}")
         K, dt = int(h.attrs["n_beam"]), float(h.attrs["dt_ms"])
@@ -57,7 +60,7 @@ def check_file(path):
             errs.append("no run_* groups")
         for r in runs:
             g = h[r]
-            miss = RUN_ATTRS - set(g.attrs)
+            miss = run_attrs - set(g.attrs)
             if miss:
                 errs.append(f"{r}: run attrs missing {sorted(miss)}")
             if set(g.keys()) != set(DATASETS):

@@ -233,6 +233,8 @@ path: the acceleration structure is updated in place.
 | test (unseen) | canyon_with_cars, etoile | 3 + 3 × 8 × 60 s | **generalization** |
 | val_shift | munich | 6 × 8 × 60 s | model selection under scene shift only (added after stage 1) |
 | test_etoile_final | etoile | 3 × 8 × 60 s | clean final test, evaluated once (added after stage 1) |
+| train_gen | 20 procedural canyons (`gen_1000`–`gen_1019`) | 40 × 8 × 60 s | multi-scene training, with train (§10) |
+| val_gen | 5 other procedural canyons (`gen_2000`–`gen_2004`) | 10 × 8 × 60 s | model selection on unseen generated scenes (§10) |
 
 Each *run* has its own seed → distinct UE trajectories and bus phases. The first 22 runs
 × 6000 steps = 132k ray-trace calls; the two added splits are 9 more runs (54k calls; val_shift has 6 seeds because munich has few SNR drops, §3).
@@ -348,8 +350,9 @@ committed.
 start phases. Sionna's `PathSolver(seed=…)` is also fixed. Seeds are recorded per run in
 the HDF5 attrs, so any run is exactly reproducible. Split seed ranges are disjoint
 (train 0–9, val 100–102, test-seen 200–202, test-cars 300–302, test-etoile 400–402,
-val-shift 500–505, test-etoile-final 410–412);
-`beam/colab/run_plan.py::check_disjoint` asserts it before any run is generated.
+val-shift 500–505, test-etoile-final 410–412, train-gen 600–639, val-gen 700–709);
+procedural scene seeds are disjoint too (train-gen 1000–1019, val-gen 2000–2004).
+`beam/colab/run_plan.py::check_disjoint` asserts both before any run is generated.
 
 ---
 
@@ -392,14 +395,16 @@ Dr.Jit CUDA). Plan:
 
 ---
 
-## 9. Final dataset (generated 2026-12-15)
+## 9. Final dataset (generated 2026-12-15, shift splits 2026-12-16)
 
-All 22 runs generated on GPU (`cuda_ad_mono_polarized`, 129–147 ms/step steady, first
+The first 22 runs generated on GPU (`cuda_ad_mono_polarized`, 129–147 ms/step steady, first
 run of each split — ~4× the local CPU, not 10–100×). Train on Colab; val and the three
 test splits on Kaggle (notebook `generate_remaining`, version 1). Merged locally with
 `run_plan.py --merge-from` into `data/raw/beam/full/<split>.h5` (gitignored); all five
 files PASS `preflight_data.py`. val run_100/101 existed on both Drive and Kaggle; the
-Kaggle copies were used.
+Kaggle copies were used. The 9 shift-split runs (val_shift, test_etoile_final) were
+generated afterwards on Kaggle (`generate_remaining`, version 2), merged the same way;
+both files PASS `preflight_data.py`.
 
 Each run: 60 s, dt 10 ms (6000 steps), 8 UEs (6 on y=+4, 2 on y=−4), 6 buses + 2 trucks.
 
@@ -410,17 +415,24 @@ Each run: 60 s, dt 10 ms (6000 steps), 8 UEs (6 on y=+4, 2 on y=−4), 6 buses +
 | test_seen | canyon | 200–202 | 3 | 144 000 | **8.2 %** | 30.3 % | 121 | 981 / 3000 ms | 85 % | 23 % | 1.02 /s/UE | 31.7 MB |
 | test_cars | canyon + cars | 300–302 | 3 | 144 000 | **6.7 %** | 28.7 % | 90 | 1067 / 3000 ms | 96 % | 22 % | 0.78 /s/UE | 31.8 MB |
 | test_etoile | etoile | 400–402 | 3 | 144 000 | **26.8 %** | 28.0 % | 310 | 1247 / 3000 ms | 90 % | 87 % | 1.23 /s/UE | 32.0 MB |
+| val_shift | munich | 500–505 | 6 | 288 000 | **2.5 %** | 23.1 % | 148 | 495 / 3000 ms | 98 % | 11 % | 1.17 /s/UE | 67.0 MB |
+| test_etoile_final | etoile | 410–412 | 3 | 144 000 | **21.6 %** | 24.3 % | 246 | 1265 / 3100 ms | 91 % | 81 % | 0.90 /s/UE | 32.1 MB |
 
 SNR-drop = §6 label (`snr_drop_blockage`, 200 ms window, 10 dB); LOS-lost = `los_blocked`;
 an event is a maximal run of consecutive SNR-drop steps of one UE (bounded at ~3 s by
-`max_hold_ms`). Total 1.06 M UE-samples, 232 MB merged.
+`max_hold_ms`). Total 1.49 M UE-samples, 331 MB merged. test_etoile (400–402) was seen
+during development; test_etoile_final (410–412) is evaluated once, at the end.
+Munich drops are rare and short (2.5 %, mean event 495 ms): reflections there keep 89 %
+of LOS-lost samples above the threshold, so val_shift tests a lower-prevalence shift,
+etoile a higher one.
 
 **Backups of the raw runs** (the merged files can be rebuilt from either with
 `run_plan.py --merge-from`):
 - **Google Drive:** `MyDrive/beamslice/datasets/` — `runs/train/run_000…run_009.h5`
   (Colab) plus the downloaded zips.
 - **Kaggle:** output of notebook `generate_remaining`, **version 1** —
-  `datasets/runs/{val,test_seen,test_cars,test_etoile}/`.
+  `datasets/runs/{val,test_seen,test_cars,test_etoile}/`; **version 2** —
+  `datasets/runs/{val_shift,test_etoile_final}/`.
 
 **Etoile is a shifted label distribution, not just a shifted scene.** Etoile has few
 reflectors near the street, so once LOS is lost there is usually no reflected path within
@@ -433,3 +445,109 @@ samples above the drop threshold. For phase 1.4:
 - **check conformal coverage under shift**: calibrate on val (canyon), then measure the
   empirical coverage and set size separately on test_seen, test_cars and test_etoile;
   report the gap, and if etoile under-covers, say so rather than recalibrating on test.
+
+## 10. Procedural multi-scene training data (domain randomization)
+
+Stage 1 showed location memorization: models trained on one canyon fail on etoile
+(docs/phase1-model.md §6.1). To train on many geometries without touching the held-out
+scenes, `beam/data/scenes/procedural.py` builds **random straight urban canyons** as
+Sionna RT scenes, each fully determined by a **scene seed** (`gen_<seed>`). The meshes
+are written on demand to a cache (`$BEAMSLICE_SCENE_CACHE`, default
+`/tmp/beamslice_scenes/v<GEN_VERSION>/`), so nothing binary is committed and Kaggle builds
+the same scene from the seed. `generate_dataset.load_config` takes the placement (gNB,
+lanes, sidewalks, blocker sizes) from the same seed, so the generator and the pre-flight
+checks see identical geometry. Each run stores `scene`, `tx_pos` and `scene_params` (the
+full JSON) in its own group attrs.
+
+| parameter | distribution |
+|---|---|
+| street width (facade to facade) | U(12, 30) m |
+| sidewalks | U(2.5, min(5, W/4)) m each; carriageway half-width c = W/2 − sidewalk |
+| lanes | max(1, ⌊c / 3.25⌋) per direction; bus lane = kerb-side lane (p 0.7) else any; truck lane any; opposite direction mirrored at −y |
+| cross streets | 10–20 m gaps on both sides, every 50–90 m (2–4 per scene) |
+| buildings | 15–60 m long, alleys 0–4 m (p 0.5), setback 0–1.5 m (p 0.5), depth 12–30 m, height U(8, 40) m; 8–17 per scene |
+| facade material | ITU concrete / glass / brick (p 0.4 / 0.3 / 0.3), per building, thickness 0.1 m as in the canyon |
+| ground | concrete plane, 250 m × (W + 70) m |
+| gNB | facade-mounted 0.6 m off the facade (as in the canyon) or kerb pole; x U(−40, 40) m; height U(6, 15) m |
+| gNB side | −y, then the whole layout is mirrored y → −y with p 0.5 (gNB on +y; 8 of the 20 train_gen and 2 of the 5 val_gen scenes) |
+| UEs | one line inside each sidewalk: 6 on the far sidewalk, 2 on the gNB side; x in [−85, 85] m (as in the canyon) |
+| bus / truck | length, width, height each × U(0.85, 1.15) per scene |
+
+**Blockability constraint.** For a sidewalk UE, the LOS height where it crosses a lane
+depends only on the across-street fraction f: z = h − (h − 1.5) f. A bus blocks only if
+z < roof − 0.3 m, so a tall gNB in a narrow street cannot be blocked at all. The
+generator draws the blocker sizes and the gNB height first, then redraws the layout
+(lanes, UE sidewalk y, mount) until the pre-flight lane check holds; if no layout fits,
+sizes and height are redrawn (width, buildings and cross streets never are). Over 5000
+seeds: gNB height median 8.2 m (p10 6.4, p90 12.5), 7.3 m median for W < 18 m and 9.9 m
+for W ≥ 24 m; facade mount 79 %. **Accepted bias:** gNB heights are skewed low,
+because only layouts where a bus can block the far-side LOS are kept; narrow streets
+host only low gNBs.
+
+**gNB side (mirroring).** The layout is drawn with the gNB on −y, then, with p 0.5
+(the last draw, so the rest of the scene does not depend on it), mirrored y → −y as a
+whole: buildings, gNB, both UE lines (6 UEs on the far sidewalk, 2 on the gNB side),
+lanes and driving directions (+x vehicles then drive at −lane_y). The gNB array is not
+rotated (it faces +x in every scene), so in mirrored scenes a far-side blockage moves
+across the beam map in the opposite azimuth direction; without this, every training
+scene would show the same sweep direction. `GEN_VERSION` 2 = the version-1 draws plus
+the mirror draw (`RNG_STREAM` 1), so un-mirrored scenes are identical to version 1
+and the cost and label numbers below (measured on version 1; gen_1006 is mirrored in
+version 2, which reflects the geometry and leaves the cost unchanged) still apply.
+
+**Deliberately absent:** roundabouts, open plazas, curved streets (etoile-like), and any
+built-in Sionna scene (munich stays the shift-validation scene).
+
+**Splits** (`run_plan.TRAIN_GEN`, `VAL_GEN`): `train_gen` = scenes `gen_1000`–`gen_1019`,
+2 runs each (run seeds 600–639); `val_gen` = scenes `gen_2000`–`gen_2004`, 2 runs each
+(700–709). Scene seeds and run seeds are disjoint from each other and from every other
+split (`check_disjoint`, `beam/tests/test_procedural.py`). Training in stage 2 uses
+train + train_gen; model selection uses val + val_gen + val_shift.
+
+**Pre-flight** (`preflight_positions.py --splits train_gen,val_gen`, 60 s, exact
+trajectories): all 25 scenes / 50 runs **PASS** (UE and blocker footprints on free
+ground and in bounds, gNB on free ground, every far-side UE-step has a lane where a bus
+can block the LOS; the check now finds the far side from the gNB's side, and counts
+72 000 far-side UE-steps in every scene, mirrored or not). A 0.5 s run of mirrored
+gen_1006 stores the gNB at y = +10.2, the 6 far-side UEs at −6.6, the 2 others at +7.0
+and the +x vehicles at −3.0, and passes `preflight_data.py`. Negative controls FAIL as expected: UEs moved 3 m into the buildings
+(UE on obstacle 56–59 % of steps; the rest are in cross streets) and a 20 m gNB
+(far-side UE-steps without a blocking lane 100 %), on all 5 val_gen scenes. Geometry
+unit tests (`test_procedural.py`, 6 tests, 500 seeds): deterministic, buildings never
+enter the street or a cross street, vehicles fully on the road, far-side UEs and gNB on
+opposite sides, 40–60 % mirrored, outward normals, valid PLY.
+
+Top views (buildings by material with heights, lanes, sidewalks, UE lines, gNB):
+`beam/figures/procedural_gen_1004_topview.png` (narrow, 12.8 m),
+`procedural_gen_1006_topview.png` (21.7 m, wide sidewalks, mirrored: gNB on +y),
+`procedural_gen_1018_topview.png` (28.3 m, 3 lanes, 14 m gNB).
+
+**Cost and first label statistics (local CPU, LLVM, 6 threads, 8 UEs + 8 blockers).**
+3 s runs next to the canyon (510 ms/step): gen_1004 (12.8 m) 1.26×, gen_1002 (28.6 m)
+0.90×, gen_1006 0.86×, gen_1018 0.90×, gen_2002 0.83× → `PROCEDURAL_COST = 1.0`. Local
+timings move by up to ±50 % with host load (one gen_2002 run measured 14× under
+contention; the identical re-run, with identical outputs, was 0.83×). 10 s runs (seed
+998, one run each, so only a few events):
+
+| scene | W | gNB h | SNR-drop | LOS-lost | events | median best SNR | distinct best beams |
+|---|---|---|---|---|---|---|---|
+| gen_1002 | 28.6 m | 10.0 m | 8.3 % | 25.0 % | 10 | 40.3 dB | 11 |
+| gen_1004 | 12.8 m | 8.2 m | 4.1 % | 37.5 % | 6 | 50.2 dB | 16 |
+| gen_1015 | 21.2 m | 12.4 m | 0.9 % | 11.1 % | 1 | 53.3 dB | 11 |
+
+(canyon train 9.1 % / 26.1 %, munich 2.5 % / 23.1 %): the generated scenes span the
+prevalence range between the two built-in canyons, rather than copying the training canyon.
+
+**Reproducibility.** The same scene + seed generated in two sessions (separate scene
+caches, 6 vs 3 threads) passes `preflight_data.py --same` (discrete outputs and labels
+identical, beam SNR p99 |diff| 0.00016 dB); the scene files are byte-identical.
+
+**Kaggle.** `generate_remaining.ipynb` now defaults to `SPLITS = ['train_gen', 'val_gen']`
+and runs **one generator process per GPU** (`run_plan.generate(workers=2)` on T4 x2,
+worker i pinned with `CUDA_VISIBLE_DEVICES=i`; the scene cache is race-safe). Tested
+locally by executing the notebook's own cells (LLVM, 2 workers, 3 short runs): PASS,
+merge of the mixed-scene split PASS. Expected time: 50 runs × 6000 steps × ~135 ms
+(GPU canyon, §9) × ~1.0 + ~1 min overhead ≈ 14.5 min/run → **≈ 12 h on one GPU, ≈ 6–6.5 h
+with both**, i.e. one version within the 11 h budget. If the second worker does not
+scale (e.g. CPU-bound on Kaggle's 4 vCPUs), the budget stops the version cleanly after
+~45 runs and a second version, with the first attached as input, finishes the rest.

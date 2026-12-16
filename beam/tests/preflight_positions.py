@@ -10,11 +10,13 @@ config) and every probe point is mapped into the scene (generate_dataset.to_scen
       - UE: a 0.6 m x 0.6 m footprint around the UE,
       - blocker: its full length x width footprint (0.1 m grid),
       - gNB: its pole position (x, y),
-  * every +y UE has a blocker lane between it and the gNB (gNB_y < lane_y < UE_y) and
-    the LOS ray crosses that lane below the bus height, so a bus can block it.
+  * every far-side UE (other side of the centre line from the gNB: +y for the built-in
+    scenes, either side for mirrored procedural ones) has a blocker lane between it and
+    the gNB and the LOS ray crosses that lane below the bus height, so a bus can block it.
 
 Run:  ~/venvs/sionna/bin/python beam/tests/preflight_positions.py [--duration 60]
                 [--splits val_shift,test_etoile_final]
+Procedural scenes (gen_*, train_gen / val_gen) are built from their scene seed first.
 """
 import argparse
 import os
@@ -64,7 +66,7 @@ def in_bbox(cfg, x, y, bmin, bmax):
 
 def check_scene(scene_name, runs, duration):
     import sionna.rt as rt
-    scene = rt.load_scene(getattr(rt.scene, scene_name))
+    scene = rt.load_scene(gen.scene_file(rt, scene_name))
     bb = scene.mi_scene.bbox()
     bmin, bmax = np.array(bb.min), np.array(bb.max)
     cfg0 = gen.load_config(run_plan.CONFIG, dict(run_plan.SETTINGS, scene=scene_name))
@@ -97,11 +99,11 @@ def check_scene(scene_name, runs, duration):
             res["ue_ground"] += int((~ok_g).sum())
             res["bounds"] += int((~ok_b).sum())
             res["ue_steps"] += len(x)
-            if y0 > 0:                          # an n_ue_plus UE (+y sidewalk)
+            if y0 * tx[1] < 0:                  # far side of the centre line from the gNB
                 lanes = {b["pos"][1] for b in blockers}
                 h_min = min(b["dims"][2] for b in blockers)
                 # LOS ray height where it crosses a lane strictly between gNB and UE
-                good = [ly for ly in lanes if tx[1] < ly < y0 and
+                good = [ly for ly in lanes if min(tx[1], y0) < ly < max(tx[1], y0) and
                         tx[2] + (cfg["ue_height"] - tx[2]) * (ly - tx[1]) / (y0 - tx[1]) < h_min]
                 res["plus_ue_steps"] += len(x)
                 res["lane"] += 0 if good else len(x)
@@ -126,7 +128,8 @@ def main():
     args = ap.parse_args()
     by_scene = {}
     for split, scene, seeds in run_plan.select_plan(args.splits and args.splits.split(",")):
-        by_scene.setdefault(scene, []).extend((split, s) for s in seeds)
+        for s in seeds:
+            by_scene.setdefault(run_plan.scene_of(scene, s), []).append((split, s))
     all_ok = True
     print(f"settings {run_plan.SETTINGS}, {args.duration:.0f} s per run")
     for scene, runs in by_scene.items():
@@ -137,7 +140,7 @@ def main():
               f"UE out-of-bounds {r['bounds']}/{r['ue_steps']}, UE on obstacle "
               f"{r['ue_ground']}/{r['ue_steps']} | blocker on obstacle/out "
               f"{r['blk_ground']}/{r['blk_steps']} | gNB blocked {r['gnb']} | "
-              f"+y UE-steps without a lane {r['lane']}/{r['plus_ue_steps']}")
+              f"far-side UE-steps without a lane {r['lane']}/{r['plus_ue_steps']}")
     sys.exit(0 if all_ok else 1)
 
 

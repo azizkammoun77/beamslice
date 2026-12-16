@@ -46,6 +46,8 @@ seed**, never by random time steps (consecutive 10 ms samples are near-duplicate
 | `test_etoile.h5` | `etoile` (hard; seen during phase-1.4 development) | 400–402 |
 | `val_shift.h5` | `munich` (model selection under scene shift only) | 500–505 |
 | `test_etoile_final.h5` | `etoile` (clean final test, evaluated once) | 410–412 |
+| `train_gen.h5` | procedural `gen_1000`–`gen_1019`, 2 runs each (multi-scene training) | 600–639 |
+| `val_gen.h5` | procedural `gen_2000`–`gen_2004`, 2 runs each (model selection) | 700–709 |
 
 Generation is resumable: re-running skips any run whose `runs/<split>/run_<seed>.h5`
 exists (written atomically), so a disconnect — or a planned split over several

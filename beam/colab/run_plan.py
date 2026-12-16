@@ -6,6 +6,8 @@ Kaggle notebook (beam/kaggle/generate_remaining.ipynb) and the local dry run exe
 same code:
 
     python beam/colab/run_plan.py --out-dir /tmp/dry --duration 2 --seeds-per-split 1
+    # two runs at a time (one per GPU on Kaggle T4 x2):
+    python beam/colab/run_plan.py --out-dir /tmp/dry --splits train_gen --workers 2
     # merge runs downloaded from several places (Drive, Kaggle) into split files:
     python beam/colab/run_plan.py --out-dir data/raw/beam/full \
         --merge-from ~/Downloads/drive_datasets ~/Downloads/kaggle_output
@@ -31,27 +33,48 @@ benchmark() refuses to continue if a GPU is visible but the CUDA variant was not
 import argparse
 import glob
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(REPO, "beam", "data"))
+from scenes import procedural  # noqa: E402
 CONFIG = os.path.join(REPO, "beam", "data", "pilot.yaml")
 GENERATOR = os.path.join(REPO, "beam", "data", "generate_dataset.py")
 
 DURATION = 60.0  # s per run (full dataset)
 DT_MS = 10.0     # must match beam/data/pilot.yaml
 BENCH_SEED = 999  # benchmark run; outside every split
+# procedural scenes (gen_*): 3 s CPU runs next to the canyon in one session gave
+# 0.83-1.26x (mean 0.95; narrowest street slowest), docs/phase1-data.md §10; rounded up
+PROCEDURAL_COST = 1.0
 # Per-step cost relative to the canyon, measured in the local CPU dry run (8 UEs, 8
 # blockers): canyon ~549 ms, cars 616, etoile 804, munich 1099 (10 s run). Used only for
 # the time projection and the time-budget check.
 SCENE_COST = {"simple_street_canyon": 1.0, "simple_street_canyon_with_cars": 1.12,
-              "etoile": 1.46, "munich": 2.0}
+              "etoile": 1.46, "munich": 2.0, "procedural": PROCEDURAL_COST}
 # Blocker/UE density from the local sweep (docs/phase1-data.md §4).
 SETTINGS = dict(n_bus=6, n_truck=2, n_ue=8, n_ue_plus=6)
 
-# (split, scene, seeds). Split by whole run / disjoint seeds, never by time step.
+
+
+def procedural_split(first_scene, n_scenes, first_seed, runs_per_scene):
+    """{run seed: scene name} for n_scenes procedural scenes with consecutive run seeds."""
+    return {first_seed + runs_per_scene * i + r: procedural.scene_name(first_scene + i)
+            for i in range(n_scenes) for r in range(runs_per_scene)}
+
+
+# multi-scene training (domain randomization), docs/phase1-data.md §10: scene seeds
+# 1000-1019 (train) and 2000-2004 (val) are disjoint, and so are the run seeds
+TRAIN_GEN = procedural_split(1000, 20, 600, 2)    # runs 600-639
+VAL_GEN = procedural_split(2000, 5, 700, 2)       # runs 700-709
+
+# (split, scene, seeds). Split by whole run / disjoint seeds, never by time step. scene is
+# a scene name, or a {seed: scene name} dict for splits that mix scenes.
 PLAN = [
     ("train",       "simple_street_canyon",           list(range(0, 10))),
     ("val",         "simple_street_canyon",           list(range(100, 103))),
@@ -62,17 +85,41 @@ PLAN = [
     # under scene shift; 410-412 are the clean final etoile test, evaluated once
     ("val_shift",         "munich",                   list(range(500, 506))),
     ("test_etoile_final", "etoile",                   list(range(410, 413))),
+    ("train_gen",         TRAIN_GEN,                  sorted(TRAIN_GEN)),
+    ("val_gen",           VAL_GEN,                    sorted(VAL_GEN)),
 ]
 
 
+def scene_of(scene, seed):
+    """The scene of run `seed` in a PLAN entry whose scene is a name or a dict."""
+    return scene[seed] if isinstance(scene, dict) else scene
+
+
+def cost(scene):
+    """Per-step cost of a scene relative to the canyon."""
+    return SCENE_COST["procedural" if procedural.is_procedural(scene) else scene]
+
+
+def describe(scene):
+    """Short label of a PLAN entry's scene(s)."""
+    if not isinstance(scene, dict):
+        return scene
+    names = sorted(set(scene.values()))
+    return f"procedural {names[0]}..{names[-1]} ({len(names)} scenes)"
+
+
 def check_disjoint(plan=PLAN):
-    """Assert no seed is shared between splits (no run-level leakage)."""
-    seen = {}
-    for split, _, seeds in plan:
+    """Assert no run seed, and no procedural scene, is shared between splits."""
+    seen, scenes = {}, {}
+    for split, scene, seeds in plan:
         assert len(set(seeds)) == len(seeds), f"duplicate seed inside {split}"
         for s in seeds:
             assert s not in seen, f"seed {s} in both {seen[s]} and {split}"
             seen[s] = split
+            sc = scene_of(scene, s)
+            if procedural.is_procedural(sc):
+                assert scenes.setdefault(sc, split) == split, \
+                    f"scene {sc} in both {scenes[sc]} and {split}"
     return len(seen)
 
 
@@ -106,7 +153,8 @@ def select_plan(splits=None, plan=PLAN):
     return [e for e in plan if e[0] in splits]
 
 
-def _run_generator(scene, seed, duration, out, settings, config, variant, python, log):
+def _run_generator(scene, seed, duration, out, settings, config, variant, python, log,
+                   env=None):
     """Run generate_dataset.py once, streaming its output (a notebook cell does not show
     a child's raw stdout otherwise). Returns the wall time in seconds."""
     cmd = [python, "-u", GENERATOR, "--config", config, "--scene", scene,
@@ -117,7 +165,7 @@ def _run_generator(scene, seed, duration, out, settings, config, variant, python
     log(">> " + " ".join(cmd[2:]))
     t0 = time.time()
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True) as p:
+                          text=True, env=env) as p:
         for line in p.stdout:
             log("   " + line.rstrip())
     if p.returncode:
@@ -125,13 +173,18 @@ def _run_generator(scene, seed, duration, out, settings, config, variant, python
     return time.time() - t0
 
 
-def gpu_visible():
-    """True if nvidia-smi lists at least one GPU."""
+def gpu_count():
+    """Number of GPUs nvidia-smi lists (0 without nvidia-smi)."""
     try:
         r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
     except FileNotFoundError:
-        return False
-    return r.returncode == 0 and "GPU" in r.stdout
+        return 0
+    return sum(line.startswith("GPU") for line in r.stdout.splitlines()) if r.returncode == 0 else 0
+
+
+def gpu_visible():
+    """True if nvidia-smi lists at least one GPU."""
+    return gpu_count() > 0
 
 
 def status(out_dir, plan=PLAN, extra_roots=(), log=print):
@@ -139,7 +192,7 @@ def status(out_dir, plan=PLAN, extra_roots=(), log=print):
     remaining = []
     for split, scene, seeds in plan:
         todo = [s for s in seeds if not find_run([out_dir, *extra_roots], split, s)]
-        remaining += [(split, scene, s) for s in todo]
+        remaining += [(split, scene_of(scene, s), s) for s in todo]
         log(f"  {split:18s} {len(seeds) - len(todo):2d}/{len(seeds)} done"
             + (f"  (todo: seeds {todo})" if todo else ""))
     return remaining
@@ -170,19 +223,20 @@ def benchmark(out_dir=None, plan=PLAN, duration=2.0, full_duration=DURATION,
     full_steps = int(round(full_duration * 1000 / DT_MS))
 
     def hours(runs):
-        return sum(full_steps * steady_ms / 1000 * SCENE_COST[sc] + overhead
+        return sum(full_steps * steady_ms / 1000 * cost(sc) + overhead
                    for _, sc, _ in runs) / 3600
 
-    all_runs = [(sp, sc, s) for sp, sc, seeds in plan for s in seeds]
+    all_runs = [(sp, scene_of(sc, s), s) for sp, sc, seeds in plan for s in seeds]
     log(f"\nvariant {used} ({'GPU' if used.startswith('cuda') else 'CPU'}; "
         f"GPU visible: {gpu})")
     log(f"steady {steady_ms:.1f} ms/step (canyon, {settings['n_ue']} UEs), "
         f"per-run overhead {overhead:.0f} s")
     log(f"projected: full plan {len(all_runs)} runs x {full_duration:.0f} s = "
-        f"{hours(all_runs):.1f} h  (etoile/cars scaled by the CPU-measured cost ratios)")
+        f"{hours(all_runs):.1f} h on one GPU  (scenes scaled by the CPU-measured cost "
+        f"ratios; divide by the number of workers)")
     for split, scene, seeds in plan:
         log(f"  {split:18s} {len(seeds):2d} runs  "
-            f"{hours([(split, scene, s) for s in seeds]):.2f} h")
+            f"{hours([(split, scene_of(scene, s), s) for s in seeds]):.2f} h")
     result = dict(variant=used, steady_ms=steady_ms, overhead_s=overhead,
                   total_h=hours(all_runs))
     if out_dir:
@@ -194,41 +248,85 @@ def benchmark(out_dir=None, plan=PLAN, duration=2.0, full_duration=DURATION,
 
 def generate(out_dir, plan=PLAN, duration=DURATION, settings=SETTINGS, config=CONFIG,
              tmp_dir="/tmp/beamslice_runs", variant="auto", python=sys.executable,
-             skip_roots=(), deadline=None, log=print):
+             skip_roots=(), deadline=None, workers=1, log=print):
     """Generate every missing run; each lands in out_dir as soon as it is done.
 
     skip_roots: extra places where finished runs may already exist (not written to).
     deadline: epoch seconds; a run is not started if 1.25x the slowest run so far (scaled
-    by SCENE_COST) would end after it. Returns 'done' or 'stopped (deadline)'.
+    by SCENE_COST) would end after it.
+    workers: runs in parallel, worker i pinned to GPU i (CUDA_VISIBLE_DEVICES=i), e.g. 2 on
+    Kaggle's T4 x2. Runs are taken from one queue in plan order. A failed run stops its
+    worker; the others finish their current run and stop, then the error is raised.
+    Returns 'done' or 'stopped (deadline)'.
     """
     check_disjoint(plan)
     os.makedirs(tmp_dir, exist_ok=True)
-    per_unit = None                     # slowest seconds per unit of SCENE_COST so far
+    todo = queue.Queue()
     for split, scene, seeds in plan:
         for seed in seeds:
             have = find_run([out_dir, *skip_roots], split, seed)
             if have:
                 log(f"skip  {split}/run_{seed:03d} (exists: {have[0]})")
-                continue
-            if deadline is not None and per_unit is not None:
-                need = 1.25 * per_unit * SCENE_COST[scene]
-                if time.time() + need > deadline:
-                    log(f"stop  {split}/run_{seed:03d} not started: needs ~{need / 60:.0f} min,"
-                        f" {max(0, deadline - time.time()) / 60:.0f} min left in the budget")
-                    return "stopped (deadline)"
+            else:
+                todo.put((split, scene_of(scene, seed), seed))
+    state = dict(per_unit=None, stopped=False, error=None)  # slowest s per SCENE_COST unit
+    lock = threading.Lock()
+
+    def worker(i):
+        tag = f"[w{i}] " if workers > 1 else ""
+        env = None
+        if workers > 1:
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(i))
+
+        def wlog(msg):
+            log(tag + msg)
+        while True:
+            with lock:
+                if state["stopped"] or state["error"] is not None:
+                    return
+                try:
+                    split, scene, seed = todo.get_nowait()
+                except queue.Empty:
+                    return
+                if deadline is not None and state["per_unit"] is not None:
+                    need = 1.25 * state["per_unit"] * cost(scene)
+                    if time.time() + need > deadline:
+                        wlog(f"stop  {split}/run_{seed:03d} not started: needs "
+                             f"~{need / 60:.0f} min, {max(0, deadline - time.time()) / 60:.0f}"
+                             " min left in the budget")
+                        state["stopped"] = True
+                        return
             final = run_path(out_dir, split, seed)
             os.makedirs(os.path.dirname(final), exist_ok=True)
             tmp = os.path.join(tmp_dir, f"{split}_run_{seed:03d}.h5")
             t0 = time.time()
-            _run_generator(scene, seed, duration, tmp, settings, config, variant,
-                           python, log)
-            shutil.copyfile(tmp, final + ".part")
-            os.replace(final + ".part", final)          # atomic: run is now "done"
-            os.remove(tmp)
+            try:
+                _run_generator(scene, seed, duration, tmp, settings, config, variant,
+                               python, wlog, env=env)
+                shutil.copyfile(tmp, final + ".part")
+                os.replace(final + ".part", final)          # atomic: run is now "done"
+                os.remove(tmp)
+            except Exception as e:  # noqa: BLE001 - re-raised in the caller's thread
+                with lock:
+                    state["error"] = state["error"] or e
+                wlog(f"FAIL  {split}/run_{seed:03d}: {type(e).__name__}: {e}")
+                return
             took = time.time() - t0
-            per_unit = max(per_unit or 0.0, took / SCENE_COST[scene])
-            log(f"   saved {final}  ({took:.0f} s)")
-    return "done"
+            with lock:
+                state["per_unit"] = max(state["per_unit"] or 0.0, took / cost(scene))
+            wlog(f"   saved {final}  ({took:.0f} s)")
+
+    if workers <= 1:
+        worker(0)
+    else:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    if state["error"] is not None:
+        raise state["error"]
+    return "stopped (deadline)" if state["stopped"] else "done"
 
 
 def merge_splits(out_dir, plan=PLAN, roots=None, log=print):
@@ -257,14 +355,19 @@ def merge_splits(out_dir, plan=PLAN, roots=None, log=print):
         with h5py.File(part, "w") as dst:
             for seed in seeds:
                 with h5py.File(found[seed][0], "r") as src:
+                    want = (seed, scene_of(scene, seed))
                     got = (int(src["run_000"].attrs["seed"]), str(src.attrs["scene"]))
-                    if got != (seed, scene):
+                    if got != want:
                         dst.close()
                         os.remove(part)
-                        raise ValueError(f"{found[seed][0]}: seed/scene {got} != plan "
-                                         f"{(seed, scene)}")
+                        raise ValueError(f"{found[seed][0]}: seed/scene {got} != plan {want}")
                     if not dst.attrs:
                         dst.attrs.update(dict(src.attrs))
+                        if isinstance(scene, dict):   # per-scene attrs live in each run
+                            for k in ("scene", "tx_pos", "street_origin",
+                                      "street_heading_deg"):
+                                dst.attrs.pop(k, None)
+                            dst.attrs["scene"] = "procedural (see run attrs)"
                     src.copy("run_000", dst, name=f"run_{seed:03d}")
         os.replace(part, dst_path)
         merged.append(dst_path)
@@ -283,6 +386,8 @@ def main():
     ap.add_argument("--benchmark", action="store_true",
                     help="only run the 2 s benchmark and print the projection")
     ap.add_argument("--splits", nargs="+", default=None, help="only these splits")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="parallel runs, worker i on GPU i (CUDA_VISIBLE_DEVICES=i)")
     ap.add_argument("--merge-from", nargs="+", default=None, metavar="DIR",
                     help="only merge: build OUT_DIR/<split>.h5 from runs found in DIRs")
     args = ap.parse_args()
@@ -300,7 +405,8 @@ def main():
     if args.benchmark:
         benchmark(args.out_dir, PLAN, variant=args.variant, tmp_dir=args.tmp_dir)
         return
-    generate(args.out_dir, plan, args.duration, tmp_dir=args.tmp_dir, variant=args.variant)
+    generate(args.out_dir, plan, args.duration, tmp_dir=args.tmp_dir, variant=args.variant,
+             workers=args.workers)
     status(args.out_dir, plan)
     merge_splits(args.out_dir, plan)
 
