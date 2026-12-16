@@ -1,0 +1,13 @@
+# Model environment for BeamSlice phase 1.4 (~/venvs/ns3ml locally, Kaggle for GPU training).
+# Versions = the local ~/venvs/ns3ml (2026-12-16). Locally torch is the CPU build
+# (2.15.0+cpu, from https://download.pytorch.org/whl/cpu); `torch==2.15.0` from PyPI is the
+# CUDA build used on Kaggle (beam/kaggle/train_models.ipynb).
+torch==2.15.0
+numpy==2.5.5
+scipy==1.18.1
+h5py==3.16.0
+lightgbm==4.7.0
+scikit-learn==1.10.0
+pandas==3.1.2
+pyyaml==6.0.4
+mlflow==3.18.1

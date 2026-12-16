@@ -33,7 +33,8 @@ N_AZ = N_EL = 8
 N_BEAM = N_AZ * N_EL
 TRAIN_STRIDE = 5
 EVAL_STRIDE = 1
-DEFAULT_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "data", "raw", "beam", "full")
+DEFAULT_ROOT = os.environ.get("BEAMSLICE_DATA") or os.path.join(
+    os.path.dirname(__file__), "..", "..", "data", "raw", "beam", "full")   # Kaggle: env
 
 
 def h_steps(h_ms):

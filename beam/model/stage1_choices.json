@@ -1,0 +1,17 @@
+{
+ "source": "experiments/results/phase1_4/stage1.json (stage 1, chosen on val, 2026-12-15)",
+ "choices": {
+  "drop_params_100": {
+   "num_leaves": 15,
+   "min_child_samples": 300
+  },
+  "drop_params_200": {
+   "num_leaves": 63,
+   "min_child_samples": 300
+  },
+  "drop_params_300": {
+   "num_leaves": 63,
+   "min_child_samples": 50
+  }
+ }
+}

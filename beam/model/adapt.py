@@ -49,7 +49,7 @@ def fine_tune(net, sp_adapt, seed, absolute):
     net = copy.deepcopy(net)
     rng = np.random.default_rng(1000 + seed)
     torch.manual_seed(1000 + seed)
-    bank = Q.Bank([subsplit(sp_adapt, range(len(sp_adapt.runs)), D.TRAIN_STRIDE)])
+    bank = Q.Bank([subsplit(sp_adapt, range(len(sp_adapt.runs)), D.TRAIN_STRIDE)]).to(S2.DEVICE)
     opt = torch.optim.AdamW(net.parameters(), lr=ADAPT_LR, weight_decay=S2.WD)
     for _ in range(ADAPT_EPOCHS):
         net.train()
@@ -66,7 +66,7 @@ def fine_tune(net, sp_adapt, seed, absolute):
 
 
 def score(net, sp, absolute, thr):
-    bank = Q.Bank([sp])
+    bank = Q.Bank([sp]).to(S2.DEVICE)
     p, rk, sv, bs = S2.predict(net, sp, bank, absolute)
     dn, out = sp.drop_now(), {}
     for j, h in enumerate(D.HORIZONS_MS):
@@ -80,7 +80,7 @@ def score(net, sp, absolute, thr):
 
 def val_thresholds(net, absolute):
     sp = D.load_split("val")
-    p = S2.predict(net, sp, Q.Bank([sp]), absolute)[0]
+    p = S2.predict(net, sp, Q.Bank([sp]).to(S2.DEVICE), absolute)[0]
     return {h: M.fit_thresholds(sp.targets(h)["drop"], p[:, j], sp.drop_now())
             for j, h in enumerate(D.HORIZONS_MS)}
 
@@ -110,7 +110,9 @@ def main(argv=None):
     for seed in a.seeds:
         net = S2.Net(meta["model"], f_in)
         net.load_state_dict(torch.load(os.path.join(a.out, "models",
-                                                    f"stage2_{a.tag}_seed{seed}.pt")))
+                                                    f"stage2_{a.tag}_seed{seed}.pt"),
+                                       map_location="cpu"))
+        net.to(S2.DEVICE)
         thr = val_thresholds(net, absolute)
         for name, split, ad, ev in cases():
             if split not in loaded:

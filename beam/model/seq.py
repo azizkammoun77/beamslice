@@ -65,6 +65,19 @@ class Bank:
         self.R, self.T, self.U, _ = self.raw.shape
         self.names = [sp.name for sp in splits]
 
+    SERIES = ("raw", "drop", "best_beam", "best_snr", "obs_drop", "obs_gap")
+
+    def to(self, device):
+        """Move the series to `device` (batches are then built there); the sample index
+        stays on the CPU (it is drawn with the numpy rng)."""
+        for k in self.SERIES:
+            setattr(self, k, getattr(self, k).to(device))
+        return self
+
+    @property
+    def device(self):
+        return self.raw.device
+
     def train_times(self, rng, n=None):
         """Training samples (run, ue, t): the split index (stride 5) jittered by 0-4 steps
         and kept where a fully stretched clip (history and horizon) fits in the run."""
@@ -81,7 +94,7 @@ def clip_real_index(t, n_hist, n_fut, s):
     """Real step of every clip step: [B, n_hist + n_fut]; clip step n_hist-1 is real t.
 
     s [B] speed factors (1 = no stretch). Indices before 0 are clamped (start of run)."""
-    i = torch.arange(-(n_hist - 1), n_fut + 1, dtype=torch.float64)
+    i = torch.arange(-(n_hist - 1), n_fut + 1, dtype=torch.float64, device=t.device)
     real = t[:, None].double() + torch.round(i[None, :] * s[:, None].double())
     return real.clamp(min=0).long()
 
@@ -106,40 +119,44 @@ def measure(bank, idx, aug=False, rng=None, aug_off=()):
     aug_off: augmentation parts (AUG_PARTS) switched off, for the ablations.
     """
     B = len(idx)
+    dev = bank.device                   # the numpy draws are made on the CPU, then moved:
+    g = lambda a: torch.from_numpy(a).to(dev)   # same random stream on every device  # noqa: E731
+    idx = idx.to(dev)
     r, u, t = idx[:, 0], idx[:, 1], idx[:, 2]
     n_hist = LEAD + D.WINDOW
     if aug:
-        s = torch.from_numpy(rng.uniform(*STRETCH, B))
-        offset = torch.from_numpy(rng.uniform(-OFFSET_DB, OFFSET_DB, B)).float()
-        sigma = torch.from_numpy(rng.uniform(*NOISE_DB, B)).float()
-        p_drop = torch.from_numpy(rng.uniform(0, DROP_P, B))
+        s = g(rng.uniform(*STRETCH, B))
+        offset = g(rng.uniform(-OFFSET_DB, OFFSET_DB, B)).float()
+        sigma = g(rng.uniform(*NOISE_DB, B)).float()
+        p_drop = g(rng.uniform(0, DROP_P, B))
         if "stretch" in aug_off:
-            s = torch.ones(B, dtype=torch.float64)
+            s = torch.ones(B, dtype=torch.float64, device=dev)
         if "offset" in aug_off:
-            offset = torch.zeros(B)
+            offset = torch.zeros(B, device=dev)
         if "noise" in aug_off:
-            sigma = torch.zeros(B)
+            sigma = torch.zeros(B, device=dev)
         if "drop" in aug_off:
-            p_drop = torch.zeros(B, dtype=torch.float64)
+            p_drop = torch.zeros(B, dtype=torch.float64, device=dev)
     else:
-        s = torch.ones(B, dtype=torch.float64)
-        offset = torch.zeros(B)
+        s = torch.ones(B, dtype=torch.float64, device=dev)
+        offset = torch.zeros(B, device=dev)
     real = clip_real_index(t, n_hist, MAX_H, s)                      # [B, L]
     L = real.shape[1]
     raw = bank.raw[r[:, None], real, u[:, None]] + offset[:, None, None]   # [B, L, 64]
     step = int(round(D.SWEEP_MS / D.DT_MS))
     if aug:
-        phase = torch.from_numpy(rng.integers(0, step, B))
-        sw = ((torch.arange(L)[None, :] + phase[:, None]) % step) == 0
-        drop = torch.from_numpy(rng.random((B, L))) < p_drop[:, None]
+        phase = g(rng.integers(0, step, B))
+        sw = ((torch.arange(L, device=dev)[None, :] + phase[:, None]) % step) == 0
+        drop = g(rng.random((B, L))) < p_drop[:, None]
         sw = sw & ~drop
-        meas_sweep = raw + sigma[:, None, None] * torch.randn(B, L, 64)
-        meas_serv = raw + sigma[:, None, None] * torch.randn(B, L, 64)
+        # measurement noise from torch's generator of the device (seeded by manual_seed)
+        meas_sweep = raw + sigma[:, None, None] * torch.randn(B, L, 64, device=dev)
+        meas_serv = raw + sigma[:, None, None] * torch.randn(B, L, 64, device=dev)
     else:
         sw = (real % step) == 0                    # global sweep phase, as process_run
         meas_sweep = meas_serv = raw
     sw[:, 0] = True                                # a held sweep exists from clip start
-    ar = torch.arange(L)[None, :].expand(B, L)
+    ar = torch.arange(L, device=dev)[None, :].expand(B, L)
     last = torch.cummax(torch.where(sw, ar, torch.zeros_like(ar)), dim=1).values   # [B, L]
     held = torch.gather(meas_sweep, 1, last[:, :, None].expand(B, L, 64))
     beam = held.argmax(dim=2)                                         # internal, unquantized
@@ -200,7 +217,7 @@ def candidates_t(m, k=TOPK):
     as features.sweep_order: [B, k]."""
     i = LEAD + D.WINDOW - 1
     sw = m["sweep_obs"][:, i].clone()
-    sw.scatter_add_(1, m["serving_beam"][:, i:i + 1], torch.full((len(sw), 1), 0.5))
+    sw.scatter_add_(1, m["serving_beam"][:, i:i + 1], torch.full((len(sw), 1), 0.5, device=sw.device))
     return torch.sort(sw, dim=1, descending=True, stable=True).indices[:, :k]
 
 
@@ -211,6 +228,7 @@ def targets(bank, idx, m):
     beam_in_cand [B, 3], snr [B, 6] = (serving SNR at t+h on the held beam - serving obs
     now, best SNR at t+h - best reported sweep beam now) for the 3 horizons, in dB (the
     global offset moves both terms of the best-SNR change and the serving target)."""
+    idx = idx.to(bank.device)
     r, u = idx[:, 0], idx[:, 1]
     i_now = LEAD + D.WINDOW - 1
     cand = candidates_t(m)
@@ -237,7 +255,7 @@ def next_sweep_target(m):
     i_now = LEAD + D.WINDOW - 1
     fut = m["new_sweep"][:, i_now + 1:].bool()
     j = i_now + 1 + fut.float().argmax(1)          # first new sweep after t
-    nxt = m["sweep_obs"][torch.arange(len(j)), j]
+    nxt = m["sweep_obs"][torch.arange(len(j), device=j.device), j]
     det = nxt >= D.DETECT_DB
     rel = torch.where(det, (nxt - m["serving_obs"][:, i_now:i_now + 1]).clamp(REL_MIN, REL_MAX),
                       torch.full_like(nxt, REL_MIN)) / REL_SCALE

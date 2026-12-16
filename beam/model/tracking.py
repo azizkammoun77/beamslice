@@ -92,6 +92,15 @@ def flat_params(d, pre=""):
     return out
 
 
+def ensure_experiment():
+    """Create the experiment once, before parallel workers start (avoids a create race)."""
+    if not enabled():
+        return None
+    import mlflow
+    mlflow.set_tracking_uri(_uri(tracking_dir()))
+    return mlflow.set_experiment(EXPERIMENT).experiment_id
+
+
 @contextlib.contextmanager
 def run(name, tags, params):
     """Context manager yielding the mlflow module (None when tracking is off)."""

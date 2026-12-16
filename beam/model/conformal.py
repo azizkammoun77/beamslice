@@ -104,7 +104,9 @@ def main(argv=None):
     for seed in a.seeds:
         net = S2.Net(meta["model"], f_in)
         net.load_state_dict(torch.load(os.path.join(a.out, "models",
-                                                    f"stage2_{a.tag}_seed{seed}.pt")))
+                                                    f"stage2_{a.tag}_seed{seed}.pt"),
+                                       map_location="cpu"))
+        net.to(S2.DEVICE)
         per.append(run_seed(net, S, meta["absolute"]))
         log(f"conformal seed {seed} done")
     R = {n: {h: mean_std([r[n][h] for r in per]) for h in D.HORIZONS_MS} for n in S["eval"]}

@@ -178,6 +178,12 @@ Stage 2 (recipe of 2026-12-16; code `beam/model/seq.py`, `beam/model/stage2.py`)
   git commit; per-epoch train loss, LR and selection score; final metrics per split and
   horizon; best epoch; best checkpoint + config as artifacts) and one per baseline /
   LightGBM model (mean ± std over seeds). Tags: stage, inputs, train_data, pretrained.
+- **GPU / Kaggle.** `stage2.py` uses the GPU when there is one (banks, batch construction
+  and model on the device; the numpy draws are the same on every device, the measurement
+  noise comes from the device's torch generator, so GPU runs are reproducible per device
+  but not bit-identical to CPU runs). `beam/model/train_queue.py` runs specs × seeds, one
+  job per GPU, under a time budget and resumable; `beam/kaggle/train_models.ipynb` runs it
+  headless (beam/kaggle/README.md).
 - **Pretraining (compared with / without).** Self-supervised: predict the next reported
   sweep map (relative values on detected beams + detection logits) from the window, on
   the training splits, then fine-tune everything on the targets.

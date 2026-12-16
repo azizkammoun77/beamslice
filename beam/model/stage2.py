@@ -16,8 +16,12 @@ early stopping and model selection on the selection score (docs/phase1-model.md 
 thresholds on val. test_etoile is reported as seen during development;
 test_etoile_final is never loaded here (data.load_split refuses it).
 
+Device: GPU if available (BEAMSLICE_DEVICE overrides). Per-seed results in OUT/seeds/,
+merged into stage2_<tag>.json/.csv; --resume skips finished seeds, --deadline bounds the
+training time (Kaggle: beam/model/train_queue.py, beam/kaggle/train_models.ipynb).
+
   ~/venvs/ns3ml/bin/python beam/model/stage2.py --model cnngru [--quick] [--absolute]
-        [--no-aug] [--pretrain 3] [--seeds 0 1 2] [--tag NAME]
+        [--no-aug] [--pretrain 3] [--seeds 0 1 2] [--tag NAME] [--resume] [--deadline T]
 """
 import argparse
 import json
@@ -25,7 +29,7 @@ import os
 import sys
 import time
 
-THREADS = 6
+THREADS = int(os.environ.get("BEAMSLICE_THREADS", 6))   # CPU threads (local rule: <= 6)
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, str(THREADS))
 
@@ -42,6 +46,10 @@ import tracking as T  # noqa: E402
 from stage1 import OUT, flat_rows, log, mean_std  # noqa: E402
 
 torch.set_num_threads(THREADS)
+# GPU if there is one (BEAMSLICE_DEVICE=cpu|cuda|cuda:1 overrides): the banks, the batch
+# construction (seq.measure) and the model all live on DEVICE
+DEVICE = torch.device(os.environ.get("BEAMSLICE_DEVICE")
+                      or ("cuda" if torch.cuda.is_available() else "cpu"))
 HID = 64
 N_MAP = 3 * D.N_BEAM          # the three 64-blocks of the step features
 BATCH, EVAL_BATCH = 512, 4096
@@ -188,7 +196,7 @@ def predict(net, split, bank, absolute, rows=None):
         nh = len(Q.H_STEPS)
         S.append(tg["serving_now"][:, None] + out["snr"][:, :nh])
         Bs.append(tg["best_now"][:, None] + out["snr"][:, nh:])
-    cat = lambda a: torch.cat(a).numpy()  # noqa: E731
+    cat = lambda a: torch.cat(a).cpu().numpy()  # noqa: E731
     return cat(P), cat(R), cat(S), cat(Bs)
 
 
@@ -239,18 +247,19 @@ def evaluate_all(net, S, absolute):
 # training
 # --------------------------------------------------------------------------- #
 def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off=(),
-              on_epoch=None):
+              on_epoch=None, deadline=None):
     """Early stopping on the selection score (patience PATIENCE, at most max_epochs), the
     best checkpoint restored. LR: linear warm-up over the first epoch (per step), then
     ReduceLROnPlateau on the selection score (task phase) or cosine decay (pretraining,
-    which has no selection score and a fixed epoch count)."""
+    which has no selection score and a fixed epoch count). `deadline` (unix time): no new
+    epoch is started if it would end after it (info["stopped"] = "deadline")."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if absolute else 0)
-    net = Net(kind, f_in)
+    net = Net(kind, f_in).to(DEVICE)
     bank = S["train_bank"]
     hist = []
-    info = dict(best_epoch=None, epochs_run=0)
+    info = dict(best_epoch=None, epochs_run=0, stopped="max_epochs", device=str(DEVICE))
 
     def epochs(n_ep, loss_fn, tag, select):
         opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=WD)
@@ -303,6 +312,11 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
                 + (f" | select {rec['score']:.4f} {json.dumps({k: round(v, 4) for k, v in rec['per_split'].items()})}"
                    if select else "") + f" ({rec['sec']:.0f} s)")
             if select and bad >= PATIENCE:
+                info["stopped"] = "patience"
+                break
+            if deadline is not None and time.time() + (time.time() - t0) > deadline:
+                info["stopped"] = "deadline"
+                log(f"  {kind} seed {seed}: deadline, stopping after epoch {ep}")
                 break
         if best_state is not None:
             net.load_state_dict(best_state)
@@ -325,17 +339,18 @@ def load_all(quick, absolute):
     for n in train_names:
         sp = D.load_split(n, max_runs=mr)
         tr.append(sp)
-    S["train_bank"] = Q.Bank(tr)
+    S["train_bank"] = Q.Bank(tr).to(DEVICE)
     for n in evals:
         sp = D.load_split(n, max_runs=mr)
-        S[n] = (sp, Q.Bank([sp]))
+        S[n] = (sp, Q.Bank([sp]).to(DEVICE))
         log(f"{n}: {len(sp)} samples")
     log(f"train {train_names}: {len(S['train_bank'].index)} samples (stride {D.TRAIN_STRIDE})")
     return S
 
 
-def main(argv=None):
-    global BATCH, PATIENCE
+def parse(argv=None):
+    """Arguments, augmentation parts switched off, and the run tag (also used by
+    train_queue.py to find a job's result files)."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, choices=["gru", "tcn", "cnngru", "transformer"])
     ap.add_argument("--absolute", action="store_true", help="ablation: add absolute SNR inputs")
@@ -353,40 +368,71 @@ def main(argv=None):
     ap.add_argument("--quick", action="store_true", help="1 run per split, 1 seed, 2 epochs")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", default=OUT)
+    ap.add_argument("--resume", action="store_true",
+                    help="skip seeds whose result file (OUT/seeds/) already exists")
+    ap.add_argument("--deadline", type=float, default=None,
+                    help="unix time: no new epoch that would end after it (Kaggle budget)")
+    ap.add_argument("--aggregate", action="store_true",
+                    help="only merge the per-seed result files into stage2_<tag>.json/.csv")
     a = ap.parse_args(argv)
-    BATCH, PATIENCE = a.batch, a.patience
     if a.quick:
-        a.seeds, a.epochs = a.seeds[:1], min(a.epochs, 2)
+        a.epochs = min(a.epochs, 2)
+        if not a.aggregate:
+            a.seeds = a.seeds[:1]
     aug_off = tuple(x for x in a.aug_off.split(",") if x)
     assert all(x in Q.AUG_PARTS for x in aug_off), aug_off
-    if a.loss_w:
-        LOSS_W.update(drop=a.loss_w[0], beam=a.loss_w[1], snr=a.loss_w[2])
     tag = a.tag or (f"{a.model}{'_abs' if a.absolute else ''}{'_noaug' if a.no_aug else ''}"
                     f"{'_off-' + '-'.join(aug_off) if aug_off else ''}"
                     f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
                     f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
-                    f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}")
+                    f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
+                    f"{'_gen' if 'train_gen' in D.available(D.TRAIN_SPLITS) else ''}")
+    return a, aug_off, tag
+
+
+def main(argv=None):
+    global BATCH, PATIENCE
+    a, aug_off, tag = parse(argv)
+    BATCH, PATIENCE = a.batch, a.patience
+    if a.loss_w:
+        LOSS_W.update(drop=a.loss_w[0], beam=a.loss_w[1], snr=a.loss_w[2])
 
     os.makedirs(os.path.join(a.out, "models"), exist_ok=True)
+    os.makedirs(os.path.join(a.out, "seeds"), exist_ok=True)
+    if a.aggregate:
+        aggregate(a.out, tag, a.seeds)
+        return
+    todo = [sd for sd in a.seeds if not (a.resume and os.path.exists(seed_file(a.out, tag, sd)))]
+    for sd in sorted(set(a.seeds) - set(todo)):
+        log(f"seed {sd}: result file exists, skipped (--resume)")
     t0 = time.time()
-    S = load_all(a.quick, a.absolute)
-    hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
-                 patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
-                 plateau_patience=PLATEAU_PATIENCE, min_lr=MIN_LR, warmup="1 epoch",
-                 select_stride=SELECT_STRIDE, loss_w=LOSS_W, snr_scale=SNR_SCALE,
-                 window=D.WINDOW, lead=Q.LEAD, stretch=Q.STRETCH,
-                 noise_db=Q.NOISE_DB, offset_db=Q.OFFSET_DB, drop_p=Q.DROP_P, topk=Q.TOPK)
-    config = dict(model=a.model, tag=tag, absolute=a.absolute, aug=not a.no_aug,
-                  aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, threads=THREADS,
-                  f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0),
-                  train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
-                  select_rule="mean onset normalized AP over selection splits and horizons",
-                  hyper=hyper)
-    tags = dict(stage=2, model=a.model, inputs="absolute" if a.absolute else "relative",
-                train_data=T.train_data(S["train"]), pretrained="yes" if a.pretrain else "no",
-                family="neural", run_tag=tag, quick=a.quick, eval="no" if a.no_eval else "yes")
-    per_seed, meta_seeds = [], []
-    for seed in a.seeds:
+    if todo:
+        log(f"device {DEVICE}" + (f" ({torch.cuda.get_device_name(DEVICE)})"
+                                  if DEVICE.type == "cuda" else f", {THREADS} threads"))
+        S = load_all(a.quick, a.absolute)
+        hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
+                     patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
+                     plateau_patience=PLATEAU_PATIENCE, min_lr=MIN_LR, warmup="1 epoch",
+                     select_stride=SELECT_STRIDE, loss_w=LOSS_W, snr_scale=SNR_SCALE,
+                     window=D.WINDOW, lead=Q.LEAD, stretch=Q.STRETCH,
+                     noise_db=Q.NOISE_DB, offset_db=Q.OFFSET_DB, drop_p=Q.DROP_P, topk=Q.TOPK)
+        config = dict(model=a.model, tag=tag, absolute=a.absolute, aug=not a.no_aug,
+                      aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, threads=THREADS,
+                      f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0),
+                      train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
+                      select_rule="mean onset normalized AP over selection splits and horizons",
+                      hyper=hyper)
+        tags = dict(stage=2, model=a.model, inputs="absolute" if a.absolute else "relative",
+                    train_data=T.train_data(S["train"]), pretrained="yes" if a.pretrain else "no",
+                    family="neural", run_tag=tag, quick=a.quick, eval="no" if a.no_eval else "yes")
+        tags["device"] = DEVICE.type
+        config["torch"] = torch.__version__
+        config["device"] = (torch.cuda.get_device_name(DEVICE) if DEVICE.type == "cuda"
+                            else "cpu")
+    for seed in todo:
+        if a.deadline is not None and time.time() > a.deadline:
+            log(f"seed {seed}: deadline passed, not started")
+            continue
         ts = time.time()
         with T.run(f"{tag} seed {seed}", tags, dict(config, seed=seed)) as mf:
             def on_epoch(rec, mf=mf):
@@ -396,12 +442,14 @@ def main(argv=None):
                     m.update({f"select/{k}": v for k, v in rec["per_split"].items()})
                 T.log_metrics(mf, m, step=rec["epoch"])
             net, best, hist, info = train_one(a.model, S, seed, a.absolute, not a.no_aug,
-                                              a.pretrain, a.epochs, aug_off, on_epoch)
+                                              a.pretrain, a.epochs, aug_off, on_epoch,
+                                              a.deadline)
             n_par = sum(p.numel() for p in net.parameters())
             log(f"seed {seed}: best selection score {best:.4f} at epoch {info['best_epoch']} "
-                f"of {info['epochs_run']} ({time.time() - ts:.0f} s)")
+                f"of {info['epochs_run']}, stopped by {info['stopped']} "
+                f"({time.time() - ts:.0f} s)")
             ckpt = os.path.join(a.out, "models", f"stage2_{tag}_seed{seed}.pt")
-            torch.save(net.state_dict(), ckpt)
+            torch.save({k: v.detach().cpu() for k, v in net.state_dict().items()}, ckpt)
             cfg_path = os.path.join(a.out, "models", f"stage2_{tag}_seed{seed}.config.json")
             with open(cfg_path, "w") as f:
                 json.dump(dict(config, seed=seed, params=n_par, **info, best_select=best), f,
@@ -410,29 +458,49 @@ def main(argv=None):
                                    epochs_run=info["epochs_run"], n_params=n_par,
                                    train_seconds=time.time() - ts))
             if mf is not None:
+                mf.set_tag("stopped", info["stopped"])
                 mf.log_artifact(ckpt, "checkpoint")
                 mf.log_artifact(cfg_path, "checkpoint")
             if a.no_eval:
                 continue
             res, _ = evaluate_all(net, S, a.absolute)
             T.log_metrics(mf, T.result_metrics(res))
-        per_seed.append(res)
-        meta_seeds.append(dict(seed=seed, best_select=best, history=hist,
-                               seconds=time.time() - ts, params=n_par, **info))
-    if a.no_eval:
+            with open(seed_file(a.out, tag, seed), "w") as f:
+                json.dump(dict(config=config, seed=dict(seed=seed, best_select=best,
+                                                        history=hist, params=n_par,
+                                                        seconds=time.time() - ts, **info),
+                               results=res), f, indent=1, default=float)
+    if not a.no_eval:
+        aggregate(a.out, tag, a.seeds)
+    log(f"done ({time.time() - t0:.0f} s)")
+
+
+def seed_file(out, tag, seed):
+    return os.path.join(out, "seeds", f"stage2_{tag}_seed{seed}.json")
+
+
+def aggregate(out, tag, seeds):
+    """Merge the per-seed result files of `tag` into stage2_<tag>.json/.csv (mean +- std
+    over the seeds found; missing seeds are listed in meta)."""
+    got = [sd for sd in seeds if os.path.exists(seed_file(out, tag, sd))]
+    if not got:
+        log(f"{tag}: no seed result file, nothing to aggregate")
         return
-    R = {tag: {n: {h: mean_std([r[n][h] for r in per_seed]) for h in D.HORIZONS_MS}
-               for n in S["eval"]}}
-    meta = dict(config, seeds=a.seeds, seconds=time.time() - t0, per_seed=meta_seeds)
-    with open(os.path.join(a.out, f"stage2_{tag}.json"), "w") as f:
+    per = [json.load(open(seed_file(out, tag, sd))) for sd in got]
+    res = [p["results"] for p in per]
+    R = {tag: {n: {h: mean_std([r[n][h] for r in res]) for h in res[0][n]} for n in res[0]}}
+    meta = dict(per[0]["config"], seeds=got, missing_seeds=sorted(set(seeds) - set(got)),
+                per_seed=[p["seed"] for p in per])
+    with open(os.path.join(out, f"stage2_{tag}.json"), "w") as f:
         json.dump(dict(meta=meta, results=R), f, indent=1, default=float)
     rows = flat_rows(R)
     import csv
-    with open(os.path.join(a.out, f"stage2_{tag}.csv"), "w", newline="") as f:
+    with open(os.path.join(out, f"stage2_{tag}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    log(f"wrote stage2_{tag}.json/.csv ({time.time() - t0:.0f} s)")
+    log(f"wrote stage2_{tag}.json/.csv (seeds {got}"
+        + (f", missing {meta['missing_seeds']}" if meta["missing_seeds"] else "") + ")")
 
 
 if __name__ == "__main__":

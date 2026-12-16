@@ -14,7 +14,7 @@ import json
 import os
 import sys
 
-THREADS = 6
+THREADS = int(os.environ.get("BEAMSLICE_THREADS", 6))
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, str(THREADS))
 
@@ -42,8 +42,15 @@ def prepare(names):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, nargs="+", default=list(S1.SEEDS))
+    ap.add_argument("--out", default=S1.OUT)
     a = ap.parse_args(argv)
-    choices = json.load(open(os.path.join(S1.OUT, "stage1.json")))["meta"]["choices"]
+    os.makedirs(a.out, exist_ok=True)
+    p = os.path.join(S1.OUT, "stage1.json")
+    if os.path.exists(p):
+        choices = json.load(open(p))["meta"]["choices"]
+    else:   # Kaggle: results are not in the repo; the same val-chosen params, committed
+        choices = json.load(open(os.path.join(os.path.dirname(__file__),
+                                              "stage1_choices.json")))["choices"]
     train = D.available(D.TRAIN_SPLITS)
     evals = D.available(D.SELECT_SPLITS) + D.available(D.DEV_TEST_SPLITS)
     S = prepare(train + evals)
@@ -85,7 +92,7 @@ def main(argv=None):
         out.setdefault("selection_score", {})[k] = float(score)
         S1.log(f"{k}: selection score {score:.4f} over {sel}")
     tag = "lgb_reference" + ("_gen" if "train_gen" in train else "")
-    json.dump(out, open(os.path.join(S1.OUT, f"stage2_{tag}.json"), "w"), indent=1, default=float)
+    json.dump(out, open(os.path.join(a.out, f"stage2_{tag}.json"), "w"), indent=1, default=float)
     S1.log(f"wrote stage2_{tag}.json")
     import tracking
     tracking.log_summary(f"stage2_{tag}.json", out["results"], dict(seeds=a.seeds), train)
