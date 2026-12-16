@@ -15,6 +15,13 @@ from dataset import snr_drop_blockage, ssb_sweep_view  # noqa: E402
 
 SPLITS = ["train", "val", "test_seen", "test_cars", "test_etoile"]
 EVAL_SPLITS = ["val", "test_seen", "test_cars", "test_etoile"]
+# stage 2 (docs/phase1-model.md §4-5): training = train (+ train_gen once generated),
+# model selection = val + val_shift (+ val_gen once generated), test_etoile reported as
+# "seen during development", test_etoile_final evaluated once at the very end
+TRAIN_SPLITS = ["train", "train_gen"]
+SELECT_SPLITS = ["val", "val_gen", "val_shift"]
+DEV_TEST_SPLITS = ["test_seen", "test_cars", "test_etoile"]
+FINAL_SPLIT = "test_etoile_final"
 HORIZONS_MS = (100, 200, 300)
 DT_MS = 10.0
 WINDOW = 100                      # 1 s of 10 ms steps, t-99 .. t
@@ -54,7 +61,8 @@ def process_run(beam_snr_db, dt_ms=DT_MS, sweep_ms=SWEEP_MS):
     """Raw [T, U, 64] beam SNR -> inputs and ground-truth series of one run.
 
     Inputs (realistic): serving_obs [T,U], sweep_obs [T,U,64], serving_beam [T,U],
-    tss_ms [T]. Ground truth (unquantized): drop [T,U], best_beam [T,U],
+    tss_ms [T], obs_drop [T,U] and obs_gap [T,U] (observable drop state and serving minus
+    its held reference, causal over the run). Ground truth (unquantized): drop [T,U], best_beam [T,U],
     best_snr [T,U], serving_true [T,U].
     The serving beam is chosen from the raw sweep (the gNB's internal measurement is
     finer than the 1 dB report); only the reported values are floored/quantized.
@@ -62,8 +70,14 @@ def process_run(beam_snr_db, dt_ms=DT_MS, sweep_ms=SWEEP_MS):
     v = np.asarray(beam_snr_db, dtype=np.float32)
     view = ssb_sweep_view(v, dt_ms, sweep_ms)
     best_snr = v.max(axis=2)
+    serving_obs = realistic(view["serving_snr_db"])
+    # observable drop state: the label rule on the REPORTED serving SNR, causal over the
+    # run's whole history (its held reference remembers the pre-drop level for up to 3 s)
+    obs_drop, obs_ref = snr_drop_blockage(serving_obs, dt_ms, return_ref=True)
     return dict(
-        serving_obs=realistic(view["serving_snr_db"]),
+        serving_obs=serving_obs,
+        obs_drop=obs_drop.astype(np.uint8),
+        obs_gap=np.nan_to_num(serving_obs - obs_ref, nan=0.0).astype(np.float32),
         sweep_obs=realistic(view["held_sweep_vec"]),
         serving_beam=view["held_best_beam"].astype(np.int16),
         tss_ms=view["time_since_sweep_ms"].astype(np.float32),
@@ -118,9 +132,17 @@ class Split:
         return self.gather("drop", 0)
 
 
-def load_split(name, root=DEFAULT_ROOT, stride=None, max_runs=None):
+def available(names, root=DEFAULT_ROOT):
+    """The splits of `names` whose merged file exists (train_gen / val_gen arrive later)."""
+    return [n for n in names if os.path.isfile(os.path.join(root, f"{n}.h5"))]
+
+
+def load_split(name, root=DEFAULT_ROOT, stride=None, max_runs=None, final=False):
+    """final=True is required for test_etoile_final (evaluated once, at the very end)."""
     import h5py
-    stride = stride or (TRAIN_STRIDE if name == "train" else EVAL_STRIDE)
+    if name == FINAL_SPLIT and not final:
+        raise PermissionError(f"{FINAL_SPLIT} is the one-shot final test: pass final=True")
+    stride = stride or (TRAIN_STRIDE if name in TRAIN_SPLITS else EVAL_STRIDE)
     runs = []
     with h5py.File(os.path.join(root, f"{name}.h5"), "r") as f:
         dt = float(f.attrs["dt_ms"])

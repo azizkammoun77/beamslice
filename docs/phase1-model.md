@@ -136,18 +136,65 @@ Stage 1 (this stage):
    val coverage of the true future beam, else 12); L1 regressors of the SNR change
    (`snr_h` − serving now, `best_snr_h` − best sweep beam now) per horizon. 3 seeds.
 
-Stage 2 (after the new data):
-- **GRU and TCN** on the 1 s window with **scene-independent inputs only**: sweep − serving
-  SNR (64), temporal deltas of the serving SNR, the beam index relative to the serving
-  beam (no absolute beam index, no absolute SNR level), time since sweep. The absolute
-  inputs come back **only as an ablation**.
-- Multi-task heads: drop (per horizon), top-12 re-ranking of the sweep beams, SNR change.
-- **Model selection on val (canyon) AND val_shift (munich)**; the rule for combining the
-  two is fixed before training (e.g. mean onset PR-AUC over both, false alarms capped on
-  both).
-- Then split-conformal prediction calibrated on val; coverage and set size reported per
-  split, as-is if a scene under-covers.
-- **Final test on test_etoile_final, once.**
+Stage 2 (recipe of 2026-12-16; code `beam/model/seq.py`, `beam/model/stage2.py`):
+- **Data.** Training on train (+ train_gen, the procedural canyons of
+  docs/phase1-data.md §10, once generated); selection on val + val_shift (+ val_gen).
+  The pipeline is built and checked on the canyon train split first, then retrained on
+  train + train_gen for the final comparisons.
+- **Measurement model in torch.** Each batch re-runs the realistic measurement on the raw
+  per-beam SNR of the clip (20 ms SSB sweep held, serving beam = argmax of the internal
+  sweep, serving SNR every step on the held beam, −6 dB detection floor, 1 dB
+  quantization). Without augmentation it reproduces `data.process_run`, the targets and
+  the stage-1 candidate order bit-for-bit (`beam/tests/test_model_seq.py`). This lets the
+  augmentations act before the floor and quantization, where they physically happen.
+- **Inputs, scene-independent.** Per 10 ms step over the 1 s window: the 64-beam sweep as an
+  8 × 8 map (el × az) relative to the serving SNR (clipped to [−40, 20] dB; undetected
+  beams set to −40 dB plus a detection-mask map), the serving-beam position on the grid
+  (one-hot map; included per the 2026-12-16 recipe, although the stage-1 relative-only
+  ablation had no absolute beam index), the serving-SNR delta, time since the last
+  sweep, a new-sweep flag, top-1 minus serving. Fixed scales, no statistics fitted.
+  Absolute SNR levels (sweep and serving) come back **only as an ablation** (`--absolute`).
+- **Augmentation, train only.** Measurement noise N(0, σ) with σ ~ U(1, 2) dB per sample
+  (every sweep entry and serving measurement independently); global SNR offset
+  U(−6, 6) dB (moves what is detected; SNR targets move with it); time stretch: the clip
+  replays the channel at speed U(0.8, 1.25) with the sweep kept every 20 ms of clip time,
+  targets taken at real time t + h·s; dropped sweeps with p ~ U(0, 0.2) per sample.
+- **Models (small, 80–130 k parameters).** GRU (per-step MLP → GRU 64); TCN (causal,
+  dilations 1–32, receptive field 127 steps); **CNN + GRU** (main candidate: 2 conv
+  layers 8/16 on the [3, 8, 8] map at the 20 ms SSB cadence, the skipped step's scalars
+  appended, → GRU 64); a 2-layer causal Transformer only if the others beat LightGBM on val.
+- **Multi-task heads.** Drop @100/200/300 ms (BCE); beam: logits over the 64 beams masked to
+  the top-12 of the held sweep (cross-entropy where the true beam is a candidate, 98.4 %
+  of val); SNR change: serving SNR at t+h minus serving now and best SNR at t+h minus the
+  best reported beam now (Huber on dB/5). Equal loss weights.
+- **Training.** AdamW (lr 2e-3, wd 1e-4), batch 512, ≤ 100 epochs of the stride-5 training
+  samples (jittered), early stopping (patience 8) on the selection score at stride 5, best
+  checkpoint kept. LR: linear warm-up over the first epoch, then ReduceLROnPlateau on the
+  selection score (×0.5 after 3 flat epochs, floor 1e-5); pretraining (fixed epoch count,
+  no selection score) uses cosine decay.
+- **Tracking.** MLflow experiment `beamslice-phase1.4`, local file store `./mlruns`
+  (gitignored; `/kaggle/working/mlruns` on Kaggle, merged with
+  `beam/model/tracking.py merge`). One run per neural seed (hyperparameters, splits, seed,
+  git commit; per-epoch train loss, LR and selection score; final metrics per split and
+  horizon; best epoch; best checkpoint + config as artifacts) and one per baseline /
+  LightGBM model (mean ± std over seeds). Tags: stage, inputs, train_data, pretrained.
+- **Pretraining (compared with / without).** Self-supervised: predict the next reported
+  sweep map (relative values on detected beams + detection logits) from the window, on
+  the training splits, then fine-tune everything on the targets.
+- **Model selection rule (fixed before training).** Score = mean over the selection
+  splits (val, val_shift, and val_gen once it exists) and the 3 horizons of the **onset
+  normalized AP** (AP − prevalence) / (1 − prevalence), which makes the low-prevalence
+  munich split count as much as the canyon. Used for early stopping (stride 5) and for
+  choosing among models and ablations (stride 1). Thresholds are fixed on val. Event
+  recall and false alarms/UE-min are reported beside every score; the bar is the
+  stage-1 LightGBM retrained on the same training splits, all features and
+  relative-only (`beam/model/lgb_reference.py`). test_etoile is reported separately,
+  labelled "seen during development"; `data.load_split` refuses test_etoile_final
+  unless called with `final=True`.
+- **Then, on the winner:** split-conformal prediction calibrated on val (coverage and set
+  size per split, reported as-is under shift); few-shot site adaptation (fine-tune on 1
+  munich run and on 1 val_gen scene, evaluate on that scene's other runs; gain vs no
+  adaptation); **final test on test_etoile_final, once, at the very end.**
 
 ## 6. Results (stage 1, 2026-12-15)
 

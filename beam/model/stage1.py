@@ -259,6 +259,9 @@ def main(argv=None):
         w.writeheader()
         w.writerows(rows)
     log(f"wrote {tag}.json/.csv ({time.time() - t0:.0f} s)")
+    if not a.quick:
+        import tracking
+        tracking.log_summary(f"{tag}.json", R, meta, ["train"])
 
 
 if __name__ == "__main__":

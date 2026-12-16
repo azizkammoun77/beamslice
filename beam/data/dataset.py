@@ -41,7 +41,7 @@ def load_run(h5path, run="run_000"):
 # PRIMARY blockage label: SNR drop vs a precise recent reference
 # --------------------------------------------------------------------------- #
 def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
-                      min_history=5, max_hold_ms=3000.0):
+                      min_history=5, max_hold_ms=3000.0, return_ref=False):
     """Binary blockage label from the best-achievable SNR, held over the whole drop.
 
     Reference R(t) = MEDIAN of best_snr over the UNBLOCKED samples (label 0) of the
@@ -64,6 +64,8 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
     dataset's `snr_db`), i.e. degradation of the *link itself*, not of a stale beam.
 
     Shapes: best_snr_db [T] or [T, U] -> same-shaped uint8 label.
+    return_ref=True also returns the reference R used at each step (NaN before any
+    baseline exists), same shape, float64.
     """
     x = np.asarray(best_snr_db, dtype=np.float64)
     single = x.ndim == 1
@@ -75,6 +77,7 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
     max_hold = None if max_hold_ms is None else max(1, int(round(max_hold_ms / dt_ms)))
     ref = np.full(U, np.nan)                   # held reference per UE
     run = np.zeros(U, dtype=np.int64)          # consecutive labelled steps before t
+    refs = np.full((T, U), np.nan) if return_ref else None
     for t in range(T):
         lo = max(0, t - w)
         for u in range(U):
@@ -86,6 +89,10 @@ def snr_drop_blockage(best_snr_db, dt_ms, ref_window_ms=200.0, drop_db=10.0,
             if not np.isnan(ref[u]):
                 out[t, u] = x[t, u] < ref[u] - drop_db
             run[u] = run[u] + 1 if out[t, u] else 0
+        if return_ref:
+            refs[t] = ref
+    if return_ref:
+        return (out[:, 0], refs[:, 0]) if single else (out, refs)
     return out[:, 0] if single else out
 
 
