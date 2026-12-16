@@ -53,6 +53,10 @@ scene_overrides:
     tx_pos: [-60.0, -8.0, 10.0] # shift the street frame to that stretch
     ue_x_range: [-145.0, 25.0]
     bus_x_range: [-150.0, 30.0]
+  munich:                       # shift-validation scene: a straight ~21 m wide canyon
+    street_frame:               # (buildings on both sides, cross streets every 50-80 m);
+      origin: [-255.0, -14.0]   # placement keys stay in the local street frame,
+      heading_deg: 158.0        # rotated by 158 deg and shifted to this origin
 
 # --- seed / output ---
 seed: 0

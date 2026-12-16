@@ -1,8 +1,9 @@
 # Phase 1.4 — Beam / blockage prediction models (design)
 
 Data: `data/raw/beam/full/<split>.h5` (§9 of [phase1-data.md](phase1-data.md)): 22 runs ×
-8 UEs × 60 s at 10 ms. Train/val/test_seen are the canyon; test_cars and test_etoile are
-unseen geometries. Etoile has ~27 % SNR-drop positives vs ~8 % elsewhere.
+8 UEs × 60 s at 10 ms, plus 9 runs added after stage 1 (`val_shift`, `test_etoile_final`;
+§4). Train/val/test_seen are the canyon; test_cars and test_etoile are unseen geometries.
+Etoile has ~27 % SNR-drop positives vs ~8 % elsewhere.
 
 ## 1. Task
 
@@ -53,7 +54,8 @@ per-run arrays (materialized windows would be ~4 GB per split).
 
 ## 3. Metrics (one module, identical for every model, reported per split)
 
-Splits: **val, test_seen, test_cars, test_etoile**, always with the prevalence beside the
+Splits: **val, test_seen, test_cars, test_etoile** (stage 1), plus **val_shift** and, once
+at the end, **test_etoile_final** from stage 2 on, always with the prevalence beside the
 blockage numbers (etoile ~27 % vs ~8 %).
 
 **Headline = the onset subset**: samples not in a drop at t (ground truth). Most positives
@@ -88,9 +90,27 @@ Stochastic models: mean ± std over 3 seeds. Results as JSON/CSV in
 
 ## 4. Protocol
 
+| split | scene | seeds | role |
+|---|---|---|---|
+| train | canyon | 0–9 | fit |
+| val | canyon | 100–102 | model selection, thresholds, early stopping |
+| val_shift | munich | 500–505 | model selection under scene shift (stage 2 on) |
+| test_seen | canyon | 200–202 | in-distribution test |
+| test_cars | canyon + parked cars | 300–302 | mild-shift test |
+| test_etoile | etoile | 400–402 | **seen during development** — reported, not a clean test |
+| test_etoile_final | etoile | 410–412 | clean final test, evaluated **once**, at the end |
+
+Why the two added splits: the stage-2 input decision (scene-independent inputs, §5) was
+made after looking at test_etoile's stage-1 results, so test_etoile can no longer give an
+unbiased final number. Selecting on val alone cannot see scene shift (val is canyon), so
+a separate shift-validation scene (munich, a real city canyon unlike both the synthetic
+canyon and etoile) is used for selection under shift, and fresh etoile seeds are kept
+untouched as the final test.
+
 - Train on train; every choice (features, thresholds, hyperparameters, early stopping,
-  the floor/quantization parameters) on **val only**. Test splits are evaluated once
-  per finished model and never feed back into a decision.
+  the floor/quantization parameters) on **val (and, from stage 2, val_shift) only**.
+  Test splits are evaluated per finished model and never feed back into a decision;
+  test_etoile_final is evaluated once, for the final models only.
 - Fixed seeds everywhere; ≤ 6 CPU threads.
 - Unit tests (`beam/tests/`): scrambling the future (> t) does not change the inputs at
   t; labels at t equal the ground truth at t+h; floor and quantization; normalization
@@ -116,10 +136,18 @@ Stage 1 (this stage):
    val coverage of the true future beam, else 12); L1 regressors of the SNR change
    (`snr_h` − serving now, `best_snr_h` − best sweep beam now) per horizon. 3 seeds.
 
-Stage 2 (after review): TCN, GRU and a small Transformer on the full window (same
-inputs, multi-task heads for drop/beam/SNR), then split-conformal prediction calibrated
-on val — coverage and set size reported separately per test split, and reported as-is if
-etoile under-covers.
+Stage 2 (after the new data):
+- **GRU and TCN** on the 1 s window with **scene-independent inputs only**: sweep − serving
+  SNR (64), temporal deltas of the serving SNR, the beam index relative to the serving
+  beam (no absolute beam index, no absolute SNR level), time since sweep. The absolute
+  inputs come back **only as an ablation**.
+- Multi-task heads: drop (per horizon), top-12 re-ranking of the sweep beams, SNR change.
+- **Model selection on val (canyon) AND val_shift (munich)**; the rule for combining the
+  two is fixed before training (e.g. mean onset PR-AUC over both, false alarms capped on
+  both).
+- Then split-conformal prediction calibrated on val; coverage and set size reported per
+  split, as-is if a scene under-covers.
+- **Final test on test_etoile_final, once.**
 
 ## 6. Results (stage 1, 2026-12-15)
 
@@ -174,40 +202,85 @@ The observable-state persistence ("in a drop now", from the reported serving SNR
 table in the JSON) reaches all-samples PR-AUC 0.57–0.88 but only the prevalence on the
 onset subset: almost all of the all-samples score comes from drops already in progress.
 
-Findings:
+### 6.1 Findings
+
 - **Canyon (val, test_seen, test_cars): LightGBM anticipates part of the onsets.** Onset
   PR-AUC is 0.19–0.47, 19–42× the prevalence (ROC-AUC 0.91–0.95); about 35–48 % of drop
   events are warned at least h ahead, at 2.0–7.5 false alarms per UE-minute. test_cars
   (unseen parked cars) holds up. PR-AUC rises with h because the onset prevalence rises
   (0.6 % → 2.4 %).
-- **The serving-SNR slope carries no precursor** (onset ROC-AUC 0.47–0.50 on every split): a
-  blockage edge arrives within a few 10 ms steps, with no measurable SNR decline before
-  it. LightGBM's signal comes from the sweep and the level (top features:
-  `serving_minus_max_100`, `sweep_top2`, `sweep_mean`, the serving `beam` index, `std_100`;
-  `obs_drop_now` only helps the all-samples score).
-- **Etoile breaks it.** Onset PR-AUC is 0.03–0.12 (1.3–1.9× prevalence, ROC-AUC 0.58), with
-  17–27 false alarms/min; the LightGBM beam re-ranker falls *below* the last sweep (top-1
-  64–81 % vs 82–92 %, SNR loss 2.6–5.3 dB vs 1.1–2.9 dB), and the SNR regressors are worse
-  than persistence. The strongest features are absolute (the serving beam index, the
-  absolute sweep levels), which encode the canyon geometry: where along the street the UE
-  is, and so where the buses pass. They do not transfer.
+- **No precursor in the serving-SNR trend; most of the warning needs the sweep.** The
+  serving-SNR slope rule is at chance on every split (onset ROC-AUC 0.47–0.50): a blockage
+  edge arrives within a few 10 ms steps with no measurable decline before it. The
+  feature-group ablation (§6.3) refines this: serving-SNR features alone do carry some
+  signal on val (onset PR-AUC 0.11 / 0.22 / 0.27, a third to a half of it from the absolute level),
+  but adding the sweep doubles it (all features 0.24 / 0.40 / 0.46). The useful sweep
+  information is relative (the gap to the 2nd-best beam and its trend, the serving SNR
+  vs the sweep).
+- **Etoile fails because the strongest features memorize location.** Onset PR-AUC is
+  0.03–0.12 (1.3–1.9× prevalence, ROC-AUC 0.58), with 17–27 false alarms/min; the
+  LightGBM beam re-ranker falls *below* the last sweep (top-1 64–81 % vs 82–92 %, SNR
+  loss 2.6–5.3 dB vs 1.1–2.9 dB), and the SNR regressors are worse than persistence. The
+  top features are absolute (the serving beam index, absolute SNR levels of the serving
+  beam and the sweep). In one fixed canyon geometry they encode *where along the street*
+  the UE is, and so where the buses pass and which beams are about to fail: a lookup
+  that does not transfer. The ablation supports this: removing the absolute features
+  costs 20–45 % of the val PR-AUC but **raises** etoile from 0.033 / 0.088 / 0.119 to
+  0.069 / 0.121 / 0.159. It does not close the gap (etoile stays at 2.4–2.9× prevalence),
+  and the relative sweep features alone do not transfer to etoile (1.3–1.5× prevalence),
+  consistent with etoile's few reflectors changing the sweep structure.
 - **Beam:** on the canyon splits LightGBM adds only +0.1–2.6 points of top-1 and +1.0–4.2
   points of top-3 over the last sweep, and 0.0–0.2 dB of SNR loss. The 20 ms sweep is
   already a strong beam predictor at these horizons.
 - **SNR:** LightGBM lowers the serving-SNR MAE by 0.15–1.0 dB on the canyon splits (e.g.
   val 100 ms: 2.34 → 1.36 dB), and the best-SNR MAE by 0.18–1.0 dB.
+- **False-alarm counting fix (made during stage 1, before the results above).** The first
+  definition counted alarm *episodes* that did not overlap a drop. A constant alarm is
+  one episode that always overlaps some drop, so it scored 100 % warned events with
+  0 false alarms, and the max-F1 threshold of the "in a drop now" baseline was exactly
+  that degenerate always-on alarm. Now each false-alarm sample run counts once per
+  started second, so a constant alarm costs ~60 per UE-minute
+  (`beam/tests/test_model_metrics.py` checks perfect, never, constant and late alarms).
+  All numbers in this document use the fixed definition.
 
-Stage 2 recommendation:
-1. The deep models should get **scene-invariant inputs only**: relative channels (sweep −
-   serving, temporal deltas, the beam index relative to the serving beam), with no
-   absolute beam index or absolute SNR level, or with those as an ablation. This is
-   decided now, from the canyon-vs-etoile gap, before any stage-2 model sees a test split.
-   Model selection stays on val, which is canyon-only, so it cannot detect shift. The
-   etoile gap is reported, not tuned.
-2. Lead with a **GRU and a TCN** on the 1 s window (the precursor is short; 100 steps is
-   small), multi-task heads (onset-weighted drop loss, beam re-ranking over the sweep,
-   ΔSNR). Add the small Transformer only if the GRU/TCN beat LightGBM on val onset PR-AUC.
-3. Targets to beat on val: onset PR-AUC 0.25 / 0.40 / 0.47 (100 / 200 / 300 ms) at ≤ 3.0 / 6.5 / 7.5
-   false alarms/UE-min; beam top-1 91.9 / 86.9 / 82.9 %.
-4. Conformal: calibrate on val; report coverage per test split. Etoile is expected to
-   under-cover given the results above.
+### 6.2 Event recall vs false alarms (LightGBM, seed 0)
+
+![recall vs false alarms](../beam/figures/phase1_4_recall_vs_false_alarms.png)
+
+Threshold swept over val-score quantiles; dot = the operating point fixed on val
+(`beam/model/curves.py`, data in `stage1_recall_vs_fa.json`). Best event recall within a
+false-alarm budget (read off the curves):
+
+| split | h ms | ≤ 1 false alarm /UE-min | ≤ 5 /UE-min |
+|---|---|---|---|
+| val | 100 / 200 / 300 | 19 / 15 / 13 % | 41 / 25 / 26 % |
+| test_seen | 100 / 200 / 300 | 28 / 26 / 15 % | 52 / 50 / 33 % |
+| test_cars | 100 / 200 / 300 | 16 / 15 / 7 % | 48 / 40 / 28 % |
+| test_etoile (seen in dev.) | 100 / 200 / 300 | 19 / 14 / 5 % | 22 / 19 / 12 % |
+
+At ≤ 1 false alarm per UE-minute, LightGBM warns only 7–28 % of the canyon drops: the current
+features are far from an operational early-warning signal.
+
+### 6.3 Feature-group ablation (LightGBM, seed 0, onset PR-AUC)
+
+Diagnostic only (`beam/model/ablation.py`), with the stage-1 hyperparameters; test_etoile
+(400–402) is used here because it is now classed as seen during development.
+
+| features | n | val 100 | val 200 | val 300 | test_etoile 100 | 200 | 300 |
+|---|---|---|---|---|---|---|---|
+| (onset prevalence) | | 0.009 | 0.017 | 0.024 | 0.024 | 0.045 | 0.066 |
+| all | 62 | 0.241 | 0.401 | 0.464 | 0.033 | 0.088 | 0.119 |
+| serving SNR only | 40 | 0.113 | 0.220 | 0.273 | 0.068 | 0.142 | 0.176 |
+| serving SNR, relative only | 24 | 0.057 | 0.110 | 0.181 | 0.064 | 0.119 | 0.162 |
+| sweep only (relative) | 10 | 0.066 | 0.158 | 0.262 | 0.032 | 0.065 | 0.099 |
+| all relative (no absolute beam index / SNR level) | 39 | 0.133 | 0.275 | 0.371 | 0.069 | 0.121 | 0.159 |
+
+### 6.4 Consequences for stage 2
+
+The stage-2 plan (§5) follows from these findings: scene-independent inputs only
+(absolute inputs as an ablation), model selection on val and val_shift, and a single
+final test on test_etoile_final. Targets to beat on val, from the stage-1 LightGBM: onset
+PR-AUC 0.25 / 0.40 / 0.47 (100 / 200 / 300 ms) at ≤ 3.0 / 6.5 / 7.5 false alarms/UE-min;
+beam top-1 91.9 / 86.9 / 82.9 %. These use all features, including the absolute ones; the
+relative-only LightGBM (0.13 / 0.28 / 0.37) is the fair reference for scene-independent
+inputs. The val_shift references come once that split exists.

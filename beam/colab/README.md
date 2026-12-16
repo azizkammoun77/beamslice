@@ -43,7 +43,9 @@ seed**, never by random time steps (consecutive 10 ms samples are near-duplicate
 | `val.h5` | `simple_street_canyon` | 100–102 |
 | `test_seen.h5` | `simple_street_canyon` | 200–202 |
 | `test_cars.h5` | `simple_street_canyon_with_cars` (intermediate) | 300–302 |
-| `test_etoile.h5` | `etoile` (hard) | 400–402 |
+| `test_etoile.h5` | `etoile` (hard; seen during phase-1.4 development) | 400–402 |
+| `val_shift.h5` | `munich` (model selection under scene shift only) | 500–505 |
+| `test_etoile_final.h5` | `etoile` (clean final test, evaluated once) | 410–412 |
 
 Generation is resumable: re-running skips any run whose `runs/<split>/run_<seed>.h5`
 exists (written atomically), so a disconnect — or a planned split over several

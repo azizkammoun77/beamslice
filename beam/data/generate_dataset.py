@@ -202,6 +202,34 @@ def simulate_mobility(cfg):
     return init_u, init_b, positions, bus_pos
 
 
+def street_frame(cfg):
+    """(origin [x, y], heading in rad) of the local street frame in the scene.
+
+    All placement keys (tx_pos, ue_x_range, sidewalk_y, lanes, ...) are in the local
+    frame: x along the street, y across it. `street_frame: {origin: [x, y],
+    heading_deg: a}` rotates by a (counter-clockwise) and then shifts by origin. Unset =
+    identity, so scenes whose street runs along the scene x axis need nothing.
+    """
+    f = cfg.get("street_frame") or {}
+    return (np.asarray(f.get("origin", [0.0, 0.0]), dtype=np.float64),
+            float(np.deg2rad(f.get("heading_deg", 0.0))))
+
+
+def to_scene(cfg, p, is_vector=False):
+    """Local street-frame points (or vectors) [..., 3] -> scene frame."""
+    origin, th = street_frame(cfg)
+    p = np.asarray(p, dtype=np.float64)
+    if th == 0.0 and not origin.any():
+        return p.copy()
+    c, s = np.cos(th), np.sin(th)
+    out = p.copy()
+    out[..., 0] = c * p[..., 0] - s * p[..., 1]
+    out[..., 1] = s * p[..., 0] + c * p[..., 1]
+    if not is_vector:
+        out[..., :2] += origin
+    return out
+
+
 VARIANTS = {"cuda": "cuda_ad_mono_polarized", "llvm": "llvm_ad_mono_polarized"}
 WARMUP_STEPS = 20   # excluded from the steady-state ms/step (Dr.Jit JIT compilation)
 
@@ -263,12 +291,19 @@ def main():
     scene.frequency = cfg["freq_hz"]
     scene.tx_array = PlanarArray(num_rows=n_el, num_cols=n_az, pattern="iso", polarization="V")
     scene.rx_array = PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
-    scene.add(Transmitter("gnb", cfg["tx_pos"]))
+    # placement is computed in the local street frame and mapped to the scene; a rotated
+    # frame also yaws the gNB array (boresight along the street, as in the canyon), the
+    # UE arrays and the blocker boxes
+    _, yaw = street_frame(cfg)
+    orient = {} if yaw == 0.0 else {"orientation": [yaw, 0.0, 0.0]}
+    tx_scene = to_scene(cfg, cfg["tx_pos"])
+    scene.add(Transmitter("gnb", tx_scene.tolist(), **orient))
 
     # ---- UEs (receivers) and buses (movable cuboids); motion precomputed ----
     ues, blockers, ue_traj, blk_traj = simulate_mobility(cfg)
+    ue_traj, blk_traj = to_scene(cfg, ue_traj), to_scene(cfg, blk_traj)
     for i, u in enumerate(ues):
-        scene.add(Receiver(f"ue{i}", u["pos"].tolist()))
+        scene.add(Receiver(f"ue{i}", to_scene(cfg, u["pos"]).tolist(), **orient))
     n_blk = len(blockers)
     bus_objs = []
     for j, b in enumerate(blockers):
@@ -276,8 +311,10 @@ def main():
                           radio_material=scene.radio_materials[cfg["bus_material"]])
         # unit cube spans 2 m; scale to this blocker's length x width x height
         obj.scaling = (b["dims"] / 2.0).tolist()
-        obj.position = b["pos"].tolist()
-        obj.velocity = b["vel"].tolist()
+        if yaw != 0.0:
+            obj.orientation = [yaw, 0.0, 0.0]
+        obj.position = to_scene(cfg, b["pos"]).tolist()
+        obj.velocity = to_scene(cfg, b["vel"], is_vector=True).tolist()
         scene.edit(add=obj)
         bus_objs.append(obj)
 
@@ -334,7 +371,9 @@ def main():
     os.makedirs(os.path.dirname(cfg["out"]), exist_ok=True)
     with h5py.File(cfg["out"], "w") as h:
         h.attrs.update(dict(freq_hz=cfg["freq_hz"], n_az=n_az, n_el=n_el, n_beam=n_beam,
-                            dt_ms=cfg["dt_ms"], scene=cfg["scene"], tx_pos=cfg["tx_pos"],
+                            dt_ms=cfg["dt_ms"], scene=cfg["scene"], tx_pos=tx_scene,
+                            street_origin=street_frame(cfg)[0],
+                            street_heading_deg=float(np.rad2deg(yaw)),
                             p_tx_dbm=p_tx, n0_dbm=n0, max_depth=md,
                             sionna_rt_version=rt.__version__, git_commit=git_commit(),
                             created_utc=dt.datetime.now(dt.timezone.utc).isoformat(),

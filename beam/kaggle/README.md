@@ -1,9 +1,12 @@
-# Kaggle: generate the remaining splits (GPU, headless)
+# Kaggle: generate phase-1 splits (GPU, headless)
 
 `generate_remaining.ipynb` runs the same code as the Colab notebook
 (`beam/colab/run_plan.py`: same plan, settings, seeds and file names) and is meant to run
-**headless** with *Save & Run All*. Default: the 12 runs of `val`, `test_seen`,
-`test_cars`, `test_etoile` (train was generated on Colab).
+**headless** with *Save & Run All*. Default: the 9 runs added after phase-1.4 stage 1,
+`val_shift` (munich, seeds 500–505, model selection under scene shift) and
+`test_etoile_final` (etoile, seeds 410–412, the clean final test). The first 22 runs are
+already generated (train on Colab; val, test_seen, test_cars, test_etoile on Kaggle
+version 1).
 
 ## Steps
 
@@ -14,7 +17,7 @@
    - **Accelerator: GPU T4 x2** (one GPU is used),
    - **Internet: On** (needs a phone-verified account; used for `git clone` + `pip`).
 3. Optional: in the first code cell, edit `SPLITS` (default
-   `['val', 'test_seen', 'test_cars', 'test_etoile']`) or `TIME_BUDGET_H` (default 11 h;
+   `['val_shift', 'test_etoile_final']`) or `TIME_BUDGET_H` (default 11 h;
    Kaggle stops a session at 12 h).
 4. Optional, to resume after an incomplete version: **Add Input → Your Work → Notebooks**
    → this notebook's previous version. Runs found there are skipped.
@@ -32,7 +35,8 @@
 ## Merge locally (Drive + Kaggle)
 
 Unzip the Drive folder (`MyDrive/beamslice/datasets`) and the Kaggle output(s) anywhere,
-then build the five split files from all of them. Runs are found at any folder depth,
+then build the split files from all of them (`--splits` restricts the merge, e.g. to the
+new splits without rebuilding the first five). Runs are found at any folder depth,
 and each run's seed and scene are checked against the plan:
 
 ```bash

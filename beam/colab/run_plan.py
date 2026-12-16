@@ -44,9 +44,10 @@ DURATION = 60.0  # s per run (full dataset)
 DT_MS = 10.0     # must match beam/data/pilot.yaml
 BENCH_SEED = 999  # benchmark run; outside every split
 # Per-step cost relative to the canyon, measured in the local CPU dry run (8 UEs, 8
-# blockers): canyon ~549 ms, cars 616, etoile 804. Used only for the time projection.
+# blockers): canyon ~549 ms, cars 616, etoile 804, munich 1099 (10 s run). Used only for
+# the time projection and the time-budget check.
 SCENE_COST = {"simple_street_canyon": 1.0, "simple_street_canyon_with_cars": 1.12,
-              "etoile": 1.46}
+              "etoile": 1.46, "munich": 2.0}
 # Blocker/UE density from the local sweep (docs/phase1-data.md §4).
 SETTINGS = dict(n_bus=6, n_truck=2, n_ue=8, n_ue_plus=6)
 
@@ -56,7 +57,11 @@ PLAN = [
     ("val",         "simple_street_canyon",           list(range(100, 103))),
     ("test_seen",   "simple_street_canyon",           list(range(200, 203))),
     ("test_cars",   "simple_street_canyon_with_cars", list(range(300, 303))),
-    ("test_etoile", "etoile",                         list(range(400, 403))),
+    ("test_etoile", "etoile",                         list(range(400, 403))),  # seen in development
+    # added after stage 1 (docs/phase1-model.md): munich is used only for model selection
+    # under scene shift; 410-412 are the clean final etoile test, evaluated once
+    ("val_shift",         "munich",                   list(range(500, 506))),
+    ("test_etoile_final", "etoile",                   list(range(410, 413))),
 ]
 
 
@@ -135,7 +140,7 @@ def status(out_dir, plan=PLAN, extra_roots=(), log=print):
     for split, scene, seeds in plan:
         todo = [s for s in seeds if not find_run([out_dir, *extra_roots], split, s)]
         remaining += [(split, scene, s) for s in todo]
-        log(f"  {split:12s} {len(seeds) - len(todo):2d}/{len(seeds)} done"
+        log(f"  {split:18s} {len(seeds) - len(todo):2d}/{len(seeds)} done"
             + (f"  (todo: seeds {todo})" if todo else ""))
     return remaining
 
@@ -176,7 +181,7 @@ def benchmark(out_dir=None, plan=PLAN, duration=2.0, full_duration=DURATION,
     log(f"projected: full plan {len(all_runs)} runs x {full_duration:.0f} s = "
         f"{hours(all_runs):.1f} h  (etoile/cars scaled by the CPU-measured cost ratios)")
     for split, scene, seeds in plan:
-        log(f"  {split:12s} {len(seeds):2d} runs  "
+        log(f"  {split:18s} {len(seeds):2d} runs  "
             f"{hours([(split, scene, s) for s in seeds]):.2f} h")
     result = dict(variant=used, steady_ms=steady_ms, overhead_s=overhead,
                   total_h=hours(all_runs))

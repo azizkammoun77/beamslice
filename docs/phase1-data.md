@@ -133,6 +133,27 @@ inside the scene for the full run, and a blocker lane between every +y UE and th
   30, so the −y sidewalk moves to **y = −7** (`sidewalk_y_neg`).
 - `etoile`: the strip y ∈ [−12, 8] is free ground only for x ∈ [−200, 40], so the street
   frame shifts there: gNB at **x = −60**, UEs in x ∈ [−145, 25], blockers in [−150, 30].
+- `munich` (shift-validation scene, added after phase-1.4 stage 1): its streets are not
+  aligned with the scene axes, so the config has a **street frame**
+  (`street_frame: {origin, heading_deg}`). All placement keys stay in the local frame
+  (x along the street, y across), and `generate_dataset.to_scene` rotates and shifts them
+  into the scene; the gNB array, the UE arrays and the blocker boxes get the same yaw, so
+  the gNB boresight runs along the street as in the canyon. The chosen street is a
+  straight ~21 m wide canyon (buildings on both sides, cross streets every 50–80 m),
+  origin (−255, −14), heading 158°, found by scanning the top-down free-ground map for
+  straight two-sided streets ≥ 13 m wide. With the default local placement (gNB at
+  (0, −8, 10), UEs and buses in x ∈ [−85, 85]) everything stays on free ground. Unset,
+  the frame is the identity, and canyon/cars/etoile runs are unchanged (a regenerated
+  canyon run matches the stored one: identical positions, beams and LOS flags).
+  The positions pre-flight checks in the local frame, mapping every probe into the
+  scene; a 10° heading error already fails it.
+  florence (one-sided street on a piazza, like etoile) and san_francisco (no flat
+  ground) were rejected.
+  Munich is the opposite shift from etoile: in a 10 s local run (seed 500) buses cut LOS
+  on 25 % of UE-steps, but the dense facades keep a reflected path within 10 dB, so only
+  1.1 % are SNR-drop (SNR levels and beam spread match the canyon: median best SNR 53 dB,
+  17 distinct best beams). With so few drops, val_shift has **6 seeds** (500–505) so that
+  model selection under shift sees enough drop events.
 
 ---
 
@@ -210,9 +231,15 @@ path: the acceleration structure is updated in place.
 | val | simple_street_canyon | 3 × 8 × 60 s | tune / early-stop |
 | test (seen) | simple_street_canyon | 3 × 8 × 60 s | in-distribution test |
 | test (unseen) | canyon_with_cars, etoile | 3 + 3 × 8 × 60 s | **generalization** |
+| val_shift | munich | 6 × 8 × 60 s | model selection under scene shift only (added after stage 1) |
+| test_etoile_final | etoile | 3 × 8 × 60 s | clean final test, evaluated once (added after stage 1) |
 
-Each *run* has its own seed → distinct UE trajectories and bus phases. 22 runs ×
-6000 steps = 132k ray-trace calls for the full dataset.
+Each *run* has its own seed → distinct UE trajectories and bus phases. The first 22 runs
+× 6000 steps = 132k ray-trace calls; the two added splits are 9 more runs (54k calls; val_shift has 6 seeds because munich has few SNR drops, §3).
+**test_etoile (seeds 400–402) was seen during development**: the stage-2 input design
+(scene-independent inputs) was decided after looking at its stage-1 results, so it is no
+longer a clean test. It is kept and reported, labelled as such; the clean final etoile
+test is `test_etoile_final` (fresh seeds 410–412).
 
 **The split is by whole simulation run (disjoint seeds), never by random time steps.**
 Consecutive 10 ms samples within a run are almost identical (a UE moves ≤2 cm, the best
@@ -296,7 +323,9 @@ appends are cheap.
 <split>.h5
 ├─ attrs: freq_hz, n_az, n_el, n_beam, dt_ms, scene, tx_pos, p_tx_dbm, n0_dbm,
 │         sionna_rt_version, git_commit, created_utc, max_depth, gen_seconds,
-│         ms_per_step_steady, mitsuba_variant
+│         ms_per_step_steady, mitsuba_variant,
+│         street_origin, street_heading_deg   # runs generated after stage 1
+│         (tx_pos, positions and bus_pos are in scene coordinates)
 └─ run_000/ … run_NNN/
      ├─ attrs: seed, n_ue, n_bus, n_truck, n_blocker, duration_s, ue_class[], blocker_kind[]
      ├─ time_s        [T]            float32
@@ -318,7 +347,8 @@ committed.
 `np.random.default_rng(seed)`, which fixes UE start positions, speeds, directions and bus
 start phases. Sionna's `PathSolver(seed=…)` is also fixed. Seeds are recorded per run in
 the HDF5 attrs, so any run is exactly reproducible. Split seed ranges are disjoint
-(train 0–9, val 100–102, test-seen 200–202, test-cars 300–302, test-etoile 400–402);
+(train 0–9, val 100–102, test-seen 200–202, test-cars 300–302, test-etoile 400–402,
+val-shift 500–505, test-etoile-final 410–412);
 `beam/colab/run_plan.py::check_disjoint` asserts it before any run is generated.
 
 ---

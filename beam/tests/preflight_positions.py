@@ -2,7 +2,9 @@
 """Pre-flight: are all UEs / blockers / the gNB on free ground in every scene?
 
 For every (split, scene, seed) of the Colab plan, at the full run duration, the exact
-trajectories of the generator (generate_dataset.simulate_mobility) are checked:
+trajectories of the generator (generate_dataset.simulate_mobility) are checked. Checks
+run in the local street frame (x along the street, y across; `street_frame` in the
+config) and every probe point is mapped into the scene (generate_dataset.to_scene):
   * inside the scene's x/y bounding box,
   * on free ground: a top-down ray finds nothing above z = 0.05 m
       - UE: a 0.6 m x 0.6 m footprint around the UE,
@@ -12,6 +14,7 @@ trajectories of the generator (generate_dataset.simulate_mobility) are checked:
     the LOS ray crosses that lane below the bus height, so a bus can block it.
 
 Run:  ~/venvs/sionna/bin/python beam/tests/preflight_positions.py [--duration 60]
+                [--splits val_shift,test_etoile_final]
 """
 import argparse
 import os
@@ -30,12 +33,13 @@ RES = 0.1           # m: x-grid of the free-ground profiles
 UE_HALF = 0.3       # m: UE footprint half-size
 
 
-def free_profile(scene, xs, y_lo, y_hi):
-    """free[i] = True iff the strip [xs[i]-RES/2, xs[i]+RES/2] x [y_lo, y_hi] is ground."""
+def free_profile(scene, xs, y_lo, y_hi, cfg):
+    """free[i] = True iff the local strip [xs[i]-RES/2, xs[i]+RES/2] x [y_lo, y_hi] is ground."""
     import mitsuba as mi
     ys = np.arange(y_lo, y_hi + 1e-9, RES)
     X, Y = np.meshgrid(xs, ys)
-    o = mi.Point3f(X.ravel().astype(np.float32), Y.ravel().astype(np.float32),
+    P = gen.to_scene(cfg, np.stack([X, Y, np.zeros_like(X)], -1))
+    o = mi.Point3f(P[..., 0].ravel().astype(np.float32), P[..., 1].ravel().astype(np.float32),
                    np.full(X.size, 1000.0, np.float32))
     si = scene.mi_scene.ray_intersect(mi.Ray3f(o=o, d=mi.Vector3f(0, 0, -1)))
     z = np.where(np.array(si.is_valid()), np.array(si.p.z), np.inf).reshape(X.shape)
@@ -51,12 +55,25 @@ def interval_free(free, xs, lo, hi):
     return inside & (cum[i1] - cum[i0] == 0)
 
 
+def in_bbox(cfg, x, y, bmin, bmax):
+    """Local points (x, y arrays) inside the scene's x/y bounding box."""
+    P = gen.to_scene(cfg, np.stack([x, np.broadcast_to(y, np.shape(x)), np.zeros(np.shape(x))], -1))
+    return ((P[..., 0] >= bmin[0]) & (P[..., 0] <= bmax[0]) &
+            (P[..., 1] >= bmin[1]) & (P[..., 1] <= bmax[1]))
+
+
 def check_scene(scene_name, runs, duration):
     import sionna.rt as rt
     scene = rt.load_scene(getattr(rt.scene, scene_name))
     bb = scene.mi_scene.bbox()
     bmin, bmax = np.array(bb.min), np.array(bb.max)
-    xs = np.arange(bmin[0], bmax[0], RES)
+    cfg0 = gen.load_config(run_plan.CONFIG, dict(run_plan.SETTINGS, scene=scene_name))
+    if gen.street_frame(cfg0)[1] == 0.0 and not gen.street_frame(cfg0)[0].any():
+        xs = np.arange(bmin[0], bmax[0], RES)          # identity frame: the whole scene
+    else:                                              # local frame: the placement ranges
+        lo = min(cfg0["ue_x_range"][0], cfg0["bus_x_range"][0]) - 20
+        hi = max(cfg0["ue_x_range"][1], cfg0["bus_x_range"][1]) + 20
+        xs = np.arange(lo, hi, RES)
     cache, res = {}, dict(bounds=0, ue_ground=0, blk_ground=0, gnb=0, lane=0, ue_steps=0,
                           plus_ue_steps=0, blk_steps=0)
     for split, seed in runs:
@@ -66,7 +83,7 @@ def check_scene(scene_name, runs, duration):
         tx = np.array(cfg["tx_pos"], dtype=float)
         # gNB pole on free ground, inside bounds
         key = ("gnb", round(tx[1] - UE_HALF, 2), round(tx[1] + UE_HALF, 2))
-        cache.setdefault(key, free_profile(scene, xs, *key[1:]))
+        cache.setdefault(key, free_profile(scene, xs, *key[1:], cfg))
         res["gnb"] += int(not interval_free(cache[key], xs, tx[0] - UE_HALF, tx[0] + UE_HALF))
         # UEs: fixed y per UE (no lateral motion), so check a per-y free profile along x
         for i in range(P.shape[1]):
@@ -74,9 +91,9 @@ def check_scene(scene_name, runs, duration):
             assert np.ptp(y) == 0, "UE y changes over time; profile check assumes fixed y"
             y0, x = y[0], P[:, i, 0]
             key = ("ue", round(y0 - UE_HALF, 2), round(y0 + UE_HALF, 2))
-            cache.setdefault(key, free_profile(scene, xs, *key[1:]))
+            cache.setdefault(key, free_profile(scene, xs, *key[1:], cfg))
             ok_g = interval_free(cache[key], xs, x - UE_HALF, x + UE_HALF)
-            ok_b = (x >= bmin[0]) & (x <= bmax[0]) & (y0 >= bmin[1]) & (y0 <= bmax[1])
+            ok_b = in_bbox(cfg, x, y0, bmin, bmax)
             res["ue_ground"] += int((~ok_g).sum())
             res["bounds"] += int((~ok_b).sum())
             res["ue_steps"] += len(x)
@@ -93,9 +110,10 @@ def check_scene(scene_name, runs, duration):
             L, Wd = b["dims"][0], b["dims"][1]
             y0, x = B[0, j, 1], B[:, j, 0]
             key = ("blk", round(y0 - Wd / 2, 2), round(y0 + Wd / 2, 2))
-            cache.setdefault(key, free_profile(scene, xs, *key[1:]))
+            cache.setdefault(key, free_profile(scene, xs, *key[1:], cfg))
             ok = interval_free(cache[key], xs, x - L / 2, x + L / 2)
-            ok &= (x - L / 2 >= bmin[0]) & (x + L / 2 <= bmax[0])
+            for cx, cy in ((-L / 2, -Wd / 2), (-L / 2, Wd / 2), (L / 2, -Wd / 2), (L / 2, Wd / 2)):
+                ok &= in_bbox(cfg, x + cx, y0 + cy, bmin, bmax)
             res["blk_ground"] += int((~ok).sum())
             res["blk_steps"] += len(x)
     return res
@@ -104,9 +122,10 @@ def check_scene(scene_name, runs, duration):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--duration", type=float, default=run_plan.DURATION)
+    ap.add_argument("--splits", help="comma-separated split names (default: the whole plan)")
     args = ap.parse_args()
     by_scene = {}
-    for split, scene, seeds in run_plan.PLAN:
+    for split, scene, seeds in run_plan.select_plan(args.splits and args.splits.split(",")):
         by_scene.setdefault(scene, []).extend((split, s) for s in seeds)
     all_ok = True
     print(f"settings {run_plan.SETTINGS}, {args.duration:.0f} s per run")
