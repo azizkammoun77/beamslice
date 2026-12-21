@@ -36,6 +36,19 @@ def available(names, root=None):
     return [n for n in names if os.path.isfile(os.path.join(root, f"{n}.h5"))]
 
 
+def train_splits(requested=None):
+    """The training splits used: the requested ones (ablation) or all available."""
+    return available(requested or TRAIN_SPLITS)
+
+
+def train_suffix(requested=None):
+    """Run-tag suffix of the training data: _gen (train + train_gen), _canyon (train_gen
+    available but left out: the ablation), '' (before train_gen existed)."""
+    if "train_gen" in train_splits(requested):
+        return "_gen"
+    return "_canyon" if available(["train_gen"]) else ""
+
+
 def parse(argv=None):
     """Arguments, augmentation parts switched off, and the run tag (also used by
     train_queue.py to find a job's result files, without importing torch)."""
@@ -55,6 +68,9 @@ def parse(argv=None):
                     help="diagnostic: selection scores per epoch only, no stride-1 evaluation")
     ap.add_argument("--quick", action="store_true", help="1 run per split, 1 seed, 2 epochs")
     ap.add_argument("--tag", default=None)
+    ap.add_argument("--train-splits", nargs="+", default=None, choices=TRAIN_SPLITS,
+                    help="ablation: train on these splits only (default: all available "
+                         "of TRAIN_SPLITS); selection and evaluation splits are unchanged")
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--resume", action="store_true",
                     help="skip seeds whose result file (OUT/seeds/) already exists")
@@ -74,7 +90,7 @@ def parse(argv=None):
                     f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
                     f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
                     f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
-                    f"{'_gen' if 'train_gen' in available(TRAIN_SPLITS) else ''}")
+                    f"{train_suffix(a.train_splits)}")
     return a, aug_off, tag
 
 

@@ -43,6 +43,7 @@ import data as D  # noqa: E402
 import metrics as M  # noqa: E402
 import seq as Q  # noqa: E402
 import tracking as T  # noqa: E402
+import runspec  # noqa: E402
 from runspec import BATCH, MAX_EPOCHS, PATIENCE, parse  # noqa: E402,F401
 from stage1 import OUT, flat_rows, log, mean_std  # noqa: E402
 
@@ -328,10 +329,11 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
     return net, best, hist, info
 
 
-def load_all(quick, absolute):
-    """Splits and banks: training (train [+ train_gen]), selection and dev-test splits."""
+def load_all(quick, absolute, train_splits=None):
+    """Splits and banks: training (train [+ train_gen], or `train_splits` for the training
+    data ablation), selection and dev-test splits."""
     mr = 1 if quick else None
-    train_names = D.available(D.TRAIN_SPLITS)
+    train_names = runspec.train_splits(train_splits)
     select = D.available(D.SELECT_SPLITS)
     evals = select + D.available(D.DEV_TEST_SPLITS)
     S = dict(select=select, eval=evals, train=train_names)
@@ -369,7 +371,7 @@ def main(argv=None):
     if todo:
         log(f"device {DEVICE}" + (f" ({torch.cuda.get_device_name(DEVICE)})"
                                   if DEVICE.type == "cuda" else f", {THREADS} threads"))
-        S = load_all(a.quick, a.absolute)
+        S = load_all(a.quick, a.absolute, a.train_splits)
         hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
                      patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
                      plateau_patience=PLATEAU_PATIENCE, min_lr=MIN_LR, warmup="1 epoch",
