@@ -71,6 +71,13 @@ LightGBM reference on the same training splits runs on the CPU alongside
 (`RUN_LGB_REFERENCE`). The torch device is detected automatically (`stage2.DEVICE`: GPU if
 there is one, else CPU); batches are built on the GPU.
 
+The pinned packages (`beam/requirements-model.txt`) are installed into a dedicated venv
+(`/tmp/venv`) and every step (status, training queue, LightGBM, summary) runs as a
+subprocess of the venv's python. The notebook kernel only uses the standard library, so
+Kaggle's preinstalled numpy / scipy / sklearn / torch are never imported together with the
+pinned versions (version 1 failed that way: pip upgraded scipy under an already-imported
+one).
+
 1. **Dataset** (once per data version): kaggle.com → Create → New Dataset, private, upload
    the merged split files from `data/raw/beam/full/`: `train.h5`, `train_gen.h5`, `val.h5`,
    `val_gen.h5`, `val_shift.h5`, `test_seen.h5`, `test_cars.h5`, `test_etoile.h5`.
@@ -83,7 +90,8 @@ there is one, else CPU); batches are built on the GPU.
 4. Optional, first code cell: `SPECS` (e.g. `'tcn --pretrain 3'`, `'tcn --absolute'`,
    `'tcn --no-aug'`), `SEEDS`, `RUN_LGB_REFERENCE`, `TIME_BUDGET_H` (default 11 h),
    `TORCH_FROM_KAGGLE` (only if section 3 reports that the pinned torch 2.15.0 does not see
-   the GPU).
+   the GPU: the venv then sees Kaggle's torch through `--system-site-packages`, the other
+   pins still take precedence).
 5. **Save Version → Save & Run All (Commit)**. Section 3 stops the version if torch has no
    CUDA. Each epoch logs its loss, selection score per split and duration (`[w0]`/`[w1]`).
 6. When done, the log ends with the summary per spec (selection score, per split, best

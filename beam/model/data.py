@@ -13,15 +13,14 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
 from dataset import snr_drop_blockage, ssb_sweep_view  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(__file__))
+from runspec import (DEFAULT_ROOT, DEV_TEST_SPLITS, FINAL_SPLIT, SELECT_SPLITS,  # noqa: E402,F401
+                     TRAIN_SPLITS, available, data_root)
+
 SPLITS = ["train", "val", "test_seen", "test_cars", "test_etoile"]
 EVAL_SPLITS = ["val", "test_seen", "test_cars", "test_etoile"]
-# stage 2 (docs/phase1-model.md §4-5): training = train (+ train_gen once generated),
-# model selection = val + val_shift (+ val_gen once generated), test_etoile reported as
-# "seen during development", test_etoile_final evaluated once at the very end
-TRAIN_SPLITS = ["train", "train_gen"]
-SELECT_SPLITS = ["val", "val_gen", "val_shift"]
-DEV_TEST_SPLITS = ["test_seen", "test_cars", "test_etoile"]
-FINAL_SPLIT = "test_etoile_final"
+# TRAIN_SPLITS, SELECT_SPLITS, DEV_TEST_SPLITS, FINAL_SPLIT, DEFAULT_ROOT, available():
+# runspec.py (standard library only)
 HORIZONS_MS = (100, 200, 300)
 DT_MS = 10.0
 WINDOW = 100                      # 1 s of 10 ms steps, t-99 .. t
@@ -33,8 +32,6 @@ N_AZ = N_EL = 8
 N_BEAM = N_AZ * N_EL
 TRAIN_STRIDE = 5
 EVAL_STRIDE = 1
-DEFAULT_ROOT = os.environ.get("BEAMSLICE_DATA") or os.path.join(
-    os.path.dirname(__file__), "..", "..", "data", "raw", "beam", "full")   # Kaggle: env
 
 
 def h_steps(h_ms):
@@ -133,13 +130,9 @@ class Split:
         return self.gather("drop", 0)
 
 
-def available(names, root=DEFAULT_ROOT):
-    """The splits of `names` whose merged file exists (train_gen / val_gen arrive later)."""
-    return [n for n in names if os.path.isfile(os.path.join(root, f"{n}.h5"))]
-
-
-def load_split(name, root=DEFAULT_ROOT, stride=None, max_runs=None, final=False):
+def load_split(name, root=None, stride=None, max_runs=None, final=False):
     """final=True is required for test_etoile_final (evaluated once, at the very end)."""
+    root = root or data_root()
     import h5py
     if name == FINAL_SPLIT and not final:
         raise PermissionError(f"{FINAL_SPLIT} is the one-shot final test: pass final=True")

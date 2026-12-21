@@ -10,11 +10,17 @@ when less than MIN_START_MIN remain. At the end every spec is aggregated over th
 found (stage2_<tag>.json/.csv). Optional: the LightGBM reference (lgb_reference.py) on
 the CPU, alongside the GPU workers.
 
-Used by beam/kaggle/train_models.ipynb; works locally (1 CPU worker):
-  python beam/model/train_queue.py --specs "tcn" "gru" "cnngru" --seeds 0 1 2 \\
-      --out experiments/results/phase1_4 --budget-h 11 [--workers N] [--lgb]
+Imports only the standard library and runspec.py at module level (no numpy / scipy /
+sklearn / torch): every step runs in its own fresh interpreter.
+
+Used by beam/kaggle/train_models.ipynb (with the notebook's venv python); works locally:
+  python beam/model/train_queue.py status  --specs tcn gru cnngru --seeds 0 1 2 --out DIR
+  python beam/model/train_queue.py run     --specs tcn gru cnngru --seeds 0 1 2 --out DIR \\
+      --budget-h 11 [--workers N] [--lgb] [--t-start UNIX] [--log FILE]
+  python beam/model/train_queue.py summary --specs tcn gru cnngru --out DIR
 """
 import argparse
+import json
 import os
 import queue
 import shlex
@@ -36,19 +42,23 @@ def gpu_count():
         return 0
 
 
-def tag_of(spec):
-    sys.path.insert(0, HERE)
-    import stage2
-    return stage2.parse(shlex.split(spec))[2]
+sys.path.insert(0, HERE)
+import runspec  # noqa: E402  (standard library only)
+
+tag_of = runspec.tag_of
 
 
 def seed_done(out, spec, seed):
     return os.path.exists(os.path.join(out, "seeds", f"stage2_{tag_of(spec)}_seed{seed}.json"))
 
 
-def stream(proc, prefix, logf):
-    for ln in proc.stdout:
-        line = f"{prefix}{ln}"
+_OUT = threading.Lock()
+
+
+def say(msg, logf=None):
+    """One whole line per write, so the worker threads' lines never interleave."""
+    line = msg if msg.endswith("\n") else msg + "\n"
+    with _OUT:
         sys.stdout.write(line)
         sys.stdout.flush()
         if logf:
@@ -56,11 +66,16 @@ def stream(proc, prefix, logf):
             logf.flush()
 
 
+def stream(proc, prefix, logf):
+    for ln in proc.stdout:
+        say(f"{prefix}{ln}", logf)
+
+
 def run_queue(specs, seeds, out, budget_h, workers=None, lgb=False, cpu_threads=None,
               t_start=None, log_path=None):
     """Returns {"done": [...], "failed": [...], "skipped": [...], "not_started": [...]}."""
     t_start = t_start or time.time()
-    specs = [s if "--model" in s else f"--model {s}" for s in specs]
+    specs = norm_specs(specs)
     end = t_start + budget_h * 3600
     n_gpu = gpu_count()
     workers = workers or max(1, n_gpu)
@@ -100,7 +115,7 @@ def run_queue(specs, seeds, out, budget_h, workers=None, lgb=False, cpu_threads=
             cmd = [sys.executable, "-u", os.path.join(HERE, "stage2.py"), *shlex.split(spec),
                    "--seeds", str(seed), "--resume", "--out", out,
                    "--deadline", str(end - EVAL_RESERVE_MIN * 60)]
-            print(f"[w{i}] start: {spec} seed {seed}", flush=True)
+            say(f"[w{i}] start: {spec} seed {seed}", logf)
             t0 = time.time()
             p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, bufsize=1)
@@ -109,22 +124,22 @@ def run_queue(specs, seeds, out, budget_h, workers=None, lgb=False, cpu_threads=
             ok = rc == 0 and seed_done(out, spec, seed)
             with lock:
                 res["done" if ok else "failed"].append((spec, seed))
-            print(f"[w{i}] {'done' if ok else f'FAILED (rc {rc})'}: {spec} seed {seed} "
-                  f"({(time.time() - t0) / 60:.1f} min)", flush=True)
+            say(f"[w{i}] {'done' if ok else f'FAILED (rc {rc})'}: {spec} seed {seed} "
+                  f"({(time.time() - t0) / 60:.1f} min)", logf)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
     if lgb:
         def lgb_job():
             env = dict(os.environ, BEAMSLICE_THREADS=str(cpu_threads or 2), CUDA_VISIBLE_DEVICES="")
             cmd = [sys.executable, "-u", os.path.join(HERE, "lgb_reference.py"), "--out", out]
-            print("[lgb] start: LightGBM reference", flush=True)
+            say("[lgb] start: LightGBM reference", logf)
             p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, bufsize=1)
             stream(p, "[lgb] ", logf)
             rc = p.wait()
             with lock:
                 res["done" if rc == 0 else "failed"].append(("lgb_reference", None))
-            print(f"[lgb] {'done' if rc == 0 else f'FAILED (rc {rc})'}", flush=True)
+            say(f"[lgb] {'done' if rc == 0 else f'FAILED (rc {rc})'}", logf)
         threads.append(threading.Thread(target=lgb_job))
     for t in threads:
         t.start()
@@ -138,8 +153,72 @@ def run_queue(specs, seeds, out, budget_h, workers=None, lgb=False, cpu_threads=
     return res
 
 
+def norm_specs(specs):
+    return [s if "--model" in s else f"--model {s}" for s in specs]
+
+
+def lgb_file():
+    """lgb_reference.py's output name for the current training splits."""
+    return "stage2_lgb_reference" + (
+        "_gen" if "train_gen" in runspec.available(runspec.TRAIN_SPLITS) else "") + ".json"
+
+
+def lgb_done(out):
+    return os.path.exists(os.path.join(out, lgb_file()))
+
+
+def status(specs, seeds, out):
+    root = runspec.data_root()
+    print("data root:", root)
+    for n in runspec.TRAIN_SPLITS + runspec.SELECT_SPLITS + runspec.DEV_TEST_SPLITS:
+        p = os.path.join(root, f"{n}.h5")
+        print(f"  {n:14s}", f"{os.path.getsize(p) / 1e6:7.1f} MB" if os.path.exists(p)
+              else "missing")
+    if runspec.available([runspec.FINAL_SPLIT]):
+        print(f"  ({runspec.FINAL_SPLIT}.h5 is present but is never loaded here)")
+    print("training splits:", runspec.available(runspec.TRAIN_SPLITS),
+          "| selection:", runspec.available(runspec.SELECT_SPLITS))
+    missing = [n for n in ("train", "val") if not runspec.available([n])]
+    for s in norm_specs(specs):
+        done = [k for k in seeds if seed_done(out, s, k)]
+        print(f"  {s:34s} tag {tag_of(s):22s} seeds {seeds}, done {done}")
+    print(f"LightGBM reference ({lgb_file()}):", "done" if lgb_done(out) else "to do")
+    print("GPUs:", gpu_count())
+    if missing:
+        print("required splits missing:", missing)
+        return 1
+    return 0
+
+
+def summary(specs, out):
+    """Selection score (mean onset normalized AP over the selection splits and horizons,
+    docs/phase1-model.md §5) per spec, mean over the seeds found."""
+    def nap(R, n):
+        v = [R[n][h]["blockage"]["onset"]["norm_ap"]["mean"] for h in R[n]]
+        return sum(v) / len(v)
+    for s in norm_specs(specs):
+        tag = tag_of(s)
+        p = os.path.join(out, f"stage2_{tag}.json")
+        if not os.path.exists(p):
+            print(f"{tag}: no result")
+            continue
+        d = json.load(open(p))
+        R, meta = d["results"][tag], d["meta"]
+        sel = [n for n in meta["select_splits"] if n in R]
+        print(f"{tag:24s} seeds {meta['seeds']} (missing {meta['missing_seeds']}) | "
+              f"select {sum(nap(R, n) for n in sel) / len(sel):.3f} | "
+              + " ".join(f"{n} {nap(R, n):.3f}" for n in sel)
+              + (f" | test_etoile (dev) {nap(R, 'test_etoile'):.3f}" if "test_etoile" in R else "")
+              + f" | best epochs {[ps['best_epoch'] for ps in meta['per_seed']]}"
+              + f" stopped {[ps['stopped'] for ps in meta['per_seed']]}")
+    if lgb_done(out):
+        print(lgb_file(), json.load(open(os.path.join(out, lgb_file()))).get("selection_score"))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["status", "run", "summary"])
     ap.add_argument("--specs", nargs="+", required=True,
                     help='stage2.py arguments per model, e.g. "tcn" "tcn --pretrain 3"; '
                          '"--model" is added if missing')
@@ -149,9 +228,21 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--lgb", action="store_true", help="also run the LightGBM reference (CPU)")
     ap.add_argument("--cpu-threads", type=int, default=None)
+    ap.add_argument("--t-start", type=float, default=None, help="unix time the budget counts from")
+    ap.add_argument("--log", default=None)
     a = ap.parse_args(argv)
-    r = run_queue(a.specs, a.seeds, a.out, a.budget_h, a.workers, a.lgb, a.cpu_threads)
+    if a.cmd == "status":
+        return status(a.specs, a.seeds, a.out)
+    if a.cmd == "summary":
+        return summary(a.specs, a.out)
+    r = run_queue(a.specs, a.seeds, a.out, a.budget_h, a.workers, a.lgb and not lgb_done(a.out),
+                  a.cpu_threads, a.t_start, a.log)
     print({k: len(v) for k, v in r.items()})
+    if r["not_started"]:
+        print("NOT STARTED (time budget):", r["not_started"],
+              "-> run a new version with this output attached")
+    if r["failed"]:
+        print("FAILED:", r["failed"])
     return 1 if r["failed"] else 0
 
 

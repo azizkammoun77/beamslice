@@ -26,7 +26,7 @@ import features as F  # noqa: E402
 import metrics as M  # noqa: E402
 
 SEEDS = (0, 1, 2)
-OUT = os.path.join(os.path.dirname(__file__), "..", "..", "experiments", "results", "phase1_4")
+from runspec import OUT  # noqa: E402
 SLOPE_WINDOWS = (10, 20)          # 100 / 200 ms
 BLOCK_GRID = [dict(num_leaves=nl, min_child_samples=mc) for nl in (15, 63) for mc in (50, 300)]
 TOPK_CHOICES = (4, 8, 12)

@@ -43,6 +43,7 @@ import data as D  # noqa: E402
 import metrics as M  # noqa: E402
 import seq as Q  # noqa: E402
 import tracking as T  # noqa: E402
+from runspec import BATCH, MAX_EPOCHS, PATIENCE, parse  # noqa: E402,F401
 from stage1 import OUT, flat_rows, log, mean_std  # noqa: E402
 
 torch.set_num_threads(THREADS)
@@ -52,9 +53,8 @@ DEVICE = torch.device(os.environ.get("BEAMSLICE_DEVICE")
                       or ("cuda" if torch.cuda.is_available() else "cpu"))
 HID = 64
 N_MAP = 3 * D.N_BEAM          # the three 64-blocks of the step features
-BATCH, EVAL_BATCH = 512, 4096
+EVAL_BATCH = 4096             # BATCH, MAX_EPOCHS, PATIENCE, parse(): runspec.py
 LR, WD = 2e-3, 1e-4
-MAX_EPOCHS, PATIENCE = 100, 8          # early stopping on the selection score
 PLATEAU_FACTOR, PLATEAU_PATIENCE, MIN_LR = 0.5, 3, 1e-5   # LR halved after 3 flat epochs
 SELECT_STRIDE = 5             # early stopping: selection splits at stride 5
 LOSS_W = dict(drop=1.0, beam=1.0, snr=1.0)
@@ -348,46 +348,6 @@ def load_all(quick, absolute):
     return S
 
 
-def parse(argv=None):
-    """Arguments, augmentation parts switched off, and the run tag (also used by
-    train_queue.py to find a job's result files)."""
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, choices=["gru", "tcn", "cnngru", "transformer"])
-    ap.add_argument("--absolute", action="store_true", help="ablation: add absolute SNR inputs")
-    ap.add_argument("--no-aug", action="store_true", help="ablation: no augmentation")
-    ap.add_argument("--pretrain", type=int, default=0, help="next-sweep pretraining epochs")
-    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    ap.add_argument("--epochs", type=int, default=MAX_EPOCHS)
-    ap.add_argument("--aug-off", default="", help="comma list of augmentation parts to switch "
-                    f"off: {','.join(Q.AUG_PARTS)}")
-    ap.add_argument("--loss-w", type=float, nargs=3, default=None, metavar=("DROP", "BEAM", "SNR"))
-    ap.add_argument("--batch", type=int, default=BATCH)
-    ap.add_argument("--patience", type=int, default=PATIENCE)
-    ap.add_argument("--no-eval", action="store_true",
-                    help="diagnostic: selection scores per epoch only, no stride-1 evaluation")
-    ap.add_argument("--quick", action="store_true", help="1 run per split, 1 seed, 2 epochs")
-    ap.add_argument("--tag", default=None)
-    ap.add_argument("--out", default=OUT)
-    ap.add_argument("--resume", action="store_true",
-                    help="skip seeds whose result file (OUT/seeds/) already exists")
-    ap.add_argument("--deadline", type=float, default=None,
-                    help="unix time: no new epoch that would end after it (Kaggle budget)")
-    ap.add_argument("--aggregate", action="store_true",
-                    help="only merge the per-seed result files into stage2_<tag>.json/.csv")
-    a = ap.parse_args(argv)
-    if a.quick:
-        a.epochs = min(a.epochs, 2)
-        if not a.aggregate:
-            a.seeds = a.seeds[:1]
-    aug_off = tuple(x for x in a.aug_off.split(",") if x)
-    assert all(x in Q.AUG_PARTS for x in aug_off), aug_off
-    tag = a.tag or (f"{a.model}{'_abs' if a.absolute else ''}{'_noaug' if a.no_aug else ''}"
-                    f"{'_off-' + '-'.join(aug_off) if aug_off else ''}"
-                    f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
-                    f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
-                    f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
-                    f"{'_gen' if 'train_gen' in D.available(D.TRAIN_SPLITS) else ''}")
-    return a, aug_off, tag
 
 
 def main(argv=None):

@@ -105,7 +105,7 @@ def realistic_t(x):
     return torch.where(x < D.DETECT_DB, torch.full_like(x, D.FLOOR_DB), q)
 
 
-AUG_PARTS = ("noise", "offset", "stretch", "drop")
+from runspec import AUG_PARTS  # noqa: E402,F401
 
 
 def measure(bank, idx, aug=False, rng=None, aug_off=()):

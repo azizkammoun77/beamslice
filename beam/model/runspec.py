@@ -1,0 +1,87 @@
+"""Run specification shared by the stage-2 scripts: split names, data root, the stage2.py
+command line and its run tag. Standard library only, so the Kaggle notebook and
+train_queue.py can parse specs and find result files without importing numpy, scipy,
+sklearn or torch (no mixing with a kernel's preinstalled packages).
+
+data.py, seq.py, stage1.py and stage2.py re-export these names.
+"""
+import argparse
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "..", "..", "experiments", "results", "phase1_4")
+DEFAULT_ROOT = os.environ.get("BEAMSLICE_DATA") or os.path.join(
+    HERE, "..", "..", "data", "raw", "beam", "full")   # Kaggle: BEAMSLICE_DATA
+
+# stage 2 (docs/phase1-model.md §4-5): training = train (+ train_gen once generated),
+# model selection = val + val_shift (+ val_gen once generated), test_etoile reported as
+# "seen during development", test_etoile_final evaluated once at the very end
+TRAIN_SPLITS = ["train", "train_gen"]
+SELECT_SPLITS = ["val", "val_gen", "val_shift"]
+DEV_TEST_SPLITS = ["test_seen", "test_cars", "test_etoile"]
+FINAL_SPLIT = "test_etoile_final"
+
+AUG_PARTS = ("noise", "offset", "stretch", "drop")
+BATCH = 512
+MAX_EPOCHS, PATIENCE = 100, 8          # early stopping on the selection score
+
+
+def data_root():
+    return os.environ.get("BEAMSLICE_DATA") or DEFAULT_ROOT
+
+
+def available(names, root=None):
+    """The splits of `names` whose merged file exists (train_gen / val_gen arrive later)."""
+    root = root or data_root()
+    return [n for n in names if os.path.isfile(os.path.join(root, f"{n}.h5"))]
+
+
+def parse(argv=None):
+    """Arguments, augmentation parts switched off, and the run tag (also used by
+    train_queue.py to find a job's result files, without importing torch)."""
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, choices=["gru", "tcn", "cnngru", "transformer"])
+    ap.add_argument("--absolute", action="store_true", help="ablation: add absolute SNR inputs")
+    ap.add_argument("--no-aug", action="store_true", help="ablation: no augmentation")
+    ap.add_argument("--pretrain", type=int, default=0, help="next-sweep pretraining epochs")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--epochs", type=int, default=MAX_EPOCHS)
+    ap.add_argument("--aug-off", default="", help="comma list of augmentation parts to switch "
+                    f"off: {','.join(AUG_PARTS)}")
+    ap.add_argument("--loss-w", type=float, nargs=3, default=None, metavar=("DROP", "BEAM", "SNR"))
+    ap.add_argument("--batch", type=int, default=BATCH)
+    ap.add_argument("--patience", type=int, default=PATIENCE)
+    ap.add_argument("--no-eval", action="store_true",
+                    help="diagnostic: selection scores per epoch only, no stride-1 evaluation")
+    ap.add_argument("--quick", action="store_true", help="1 run per split, 1 seed, 2 epochs")
+    ap.add_argument("--tag", default=None)
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--resume", action="store_true",
+                    help="skip seeds whose result file (OUT/seeds/) already exists")
+    ap.add_argument("--deadline", type=float, default=None,
+                    help="unix time: no new epoch that would end after it (Kaggle budget)")
+    ap.add_argument("--aggregate", action="store_true",
+                    help="only merge the per-seed result files into stage2_<tag>.json/.csv")
+    a = ap.parse_args(argv)
+    if a.quick:
+        a.epochs = min(a.epochs, 2)
+        if not a.aggregate:
+            a.seeds = a.seeds[:1]
+    aug_off = tuple(x for x in a.aug_off.split(",") if x)
+    assert all(x in AUG_PARTS for x in aug_off), aug_off
+    tag = a.tag or (f"{a.model}{'_abs' if a.absolute else ''}{'_noaug' if a.no_aug else ''}"
+                    f"{'_off-' + '-'.join(aug_off) if aug_off else ''}"
+                    f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
+                    f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
+                    f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
+                    f"{'_gen' if 'train_gen' in available(TRAIN_SPLITS) else ''}")
+    return a, aug_off, tag
+
+
+def tag_of(spec):
+    """Run tag of a stage2.py argument string, e.g. 'tcn --pretrain 3'."""
+    import shlex
+    argv = shlex.split(spec)
+    if "--model" not in argv:
+        argv = ["--model", *argv]
+    return parse(argv)[2]
