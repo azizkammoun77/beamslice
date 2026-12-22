@@ -18,6 +18,7 @@ test_etoile_final is never loaded).
   BEAMSLICE_THREADS=4 ~/venvs/ns3ml/bin/python beam/model/compare2.py \\
       --tags tcn_gen gru_gen cnngru_gen [--lgb] [--name gen]
   ~/venvs/ns3ml/bin/python beam/model/compare2.py --tags ... --name gen --report
+  ~/venvs/ns3ml/bin/python beam/model/compare2.py --tags tcn_gen gru_gen cnngru_gen tcn_canyon --rules
 """
 import argparse
 import json
@@ -431,6 +432,55 @@ def report(name):
           f"{mean('vg_last5'):.3f} | {mean('sec'):.0f} |")
 
 
+# --------------------------------------------------------------------------- #
+# selection rules: pre-registered vs the corrected rule (declared 2026-12-22, after the
+# train_gen ablation showed the pre-registered mean is nearly blind to generalization)
+# --------------------------------------------------------------------------- #
+GEO_FLOOR = 1e-3      # a split at (or below) chance contributes log(0.001)
+
+
+def split_scores(per_split):
+    """{split: [per-seed onset normalized AP, mean over horizons]} -> per-seed rule scores."""
+    sel = list(per_split)
+    k = len(per_split[sel[0]])
+    return dict(
+        pre_registered=[float(np.mean([per_split[n][i] for n in sel])) for i in range(k)],
+        geometric=[float(np.exp(np.mean([np.log(max(per_split[n][i], GEO_FLOOR)) for n in sel])))
+                   for i in range(k)],
+        worst_split=[float(min(per_split[n][i] for n in sel)) for i in range(k)])
+
+
+def rules(tags, seeds, lgb_name):
+    """Ranking of the stage-2 tags and the LightGBM references under each rule."""
+    H = [str(h) for h in D.HORIZONS_MS]
+    rows = {}
+    for t in tags:
+        F = seed_files(t, seeds)
+        sel = F[seeds[0]]["config"]["select_splits"]
+        ps = {n: [float(np.mean([F[s]["results"][n][h]["blockage"]["onset"]["norm_ap"] for h in H]))
+                  for s in seeds] for n in sel}
+        rows[t] = dict(split_scores(ps), per_split={n: float(np.mean(v)) for n, v in ps.items()},
+                       train=F[seeds[0]]["config"]["train_splits"])
+    p = os.path.join(OUT, lgb_name)
+    if os.path.exists(p):
+        L = json.load(open(p))["results"]
+        for g, R in L.items():
+            ps = {n: [float(np.mean([R[n][h]["blockage"]["onset"]["norm_ap"]["mean"] for h in H]))]
+                  for n in sel}
+            rows[g] = dict(split_scores(ps), per_split={n: v[0] for n, v in ps.items()},
+                           train=None)
+    f = lambda v: f"{np.mean(v):.4f} ± {np.std(v):.4f}" if len(v) > 1 else f"{v[0]:.4f}"  # noqa: E731
+    print("| model | training data | " + " | ".join(sel) + " | pre-registered (mean) | "
+          "**corrected (geometric mean)** | worst split |")
+    print("|---|---|" + "---|" * (len(sel) + 3))
+    for t, r in sorted(rows.items(), key=lambda kv: -np.mean(kv[1]["geometric"])):
+        data = ("train + train_gen" if r["train"] and "train_gen" in r["train"]
+                else "train (canyon)" if r["train"] else "train + train_gen (ref.)")
+        print(f"| {t} | {data} | " + " | ".join(f"{r['per_split'][n]:.3f}" for n in sel)
+              + f" | {f(r['pre_registered'])} | **{f(r['geometric'])}** | {f(r['worst_split'])} |")
+    return rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--tags", nargs="+", required=True)
@@ -441,9 +491,15 @@ def main(argv=None):
     ap.add_argument("--no-plot", action="store_true")
     ap.add_argument("--report", action="store_true",
                     help="only print the markdown tables of stage2_compare_<name>.json")
+    ap.add_argument("--rules", action="store_true",
+                    help="only print the ranking of --tags (+ LightGBM refs) under each "
+                         "selection rule, from the per-seed result files")
     a = ap.parse_args(argv)
     if a.report:
         report(a.name)
+        return
+    if a.rules:
+        rules(a.tags, a.seeds, "stage2_lgb_reference_gen.json")
         return
     import stage2 as S2
     F_by_tag = {t: seed_files(t, a.seeds) for t in a.tags}

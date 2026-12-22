@@ -362,6 +362,12 @@ scene-independent inputs, by 0.05. TCN leads on val (0.325 vs 0.292); LightGBM-a
 val_gen (0.087 vs 0.072) and clearly on val_shift (0.068 vs 0.027) and test_etoile (dev).
 TCN beats LightGBM on val, so the plan's condition for trying the small Transformer is met.
 
+The training-data ablation (7.7) exposed a flaw in this rule. A canyon-only TCN, at chance
+on every other scene, **ties** the canyon + train_gen TCN under it (0.1399 vs 0.1415).
+The model kept is `tcn_gen`, on the generalization evidence. A corrected rule (geometric
+mean over splits), declared after this result, is in 7.8; under it the TCN still leads
+the stage-2 architectures but ties the GRU, and the canyon-only model drops to last.
+
 | model | params | selection score | val | val_gen | val_shift | test_etoile (dev) | best epoch | epochs run |
 |---|---|---|---|---|---|---|---|---|
 | TCN | 130 k | **0.1415 ± 0.0070** | 0.325 | 0.072 | 0.027 | 0.043 | [30, 25, 18] | [39, 34, 27] |
@@ -532,32 +538,81 @@ on canyon-only training (§6.3).
 
 ### 7.7 Ablation: does train_gen help?
 
-Same TCN recipe and schedule, trained on train (canyon) only; selection and evaluation
-splits unchanged. Seed 0 ran locally (CPU, stopped by patience at epoch 21, best 12);
-seeds 1–2 run on Kaggle (`SPECS = ['tcn --train-splits train']`, tag `tcn_canyon`) and are
-added here when they arrive.
+Same TCN recipe and schedule, trained on train (canyon) only, selection and evaluation
+splits unchanged (tag `tcn_canyon`). Seed 0 ran locally on the CPU, seeds 1–2 on Kaggle
+(version 3, T4); device changes only the noise realization, not the recipe.
 
-| split | metric | canyon only (seed 0) | train + train_gen (3 seeds) |
+| split | metric (100 / 200 / 300 ms) | canyon only (3 seeds) | train + train_gen (3 seeds) |
 |---|---|---|---|
-| val | norm. AP 100 / 200 / 300 | 0.289 / 0.423 / 0.453 | 0.224 / 0.369 / 0.382 |
-| val | ROC-AUC 100 / 200 / 300 | 0.928 / 0.921 / 0.915 | 0.918 / 0.913 / 0.898 |
-| val_gen | norm. AP | 0.002 / 0.001 / −0.001 | 0.055 / 0.080 / 0.082 |
-| val_gen | ROC-AUC | 0.582 / 0.543 / 0.509 | 0.817 / 0.787 / 0.766 |
-| val_shift | norm. AP | 0.008 / 0.015 / 0.018 | 0.021 / 0.030 / 0.030 |
-| val_shift | ROC-AUC | 0.536 / 0.541 / 0.527 | 0.787 / 0.775 / 0.754 |
-| test_etoile (dev) | ROC-AUC | 0.477 / 0.479 / 0.482 | 0.666 / 0.664 / 0.662 |
-| val_gen / val_shift | beam top-1 @ 100 ms | 45.5 / 60.6 % | 82.6 / 81.0 % |
-| — | selection score | 0.1341 | 0.1415 ± 0.0070 |
+| val | norm. AP | 0.314 / 0.450 / 0.475 (std ≤ 0.021) | 0.224 / 0.369 / 0.382 (std ≤ 0.040) |
+| val | ROC-AUC | 0.931 / 0.925 / 0.916 (std ≤ 0.006) | 0.918 / 0.913 / 0.898 (std ≤ 0.007) |
+| val_gen | norm. AP | 0.001 / 0.000 / -0.001 (std ≤ 0.001) | 0.055 / 0.080 / 0.082 (std ≤ 0.015) |
+| val_gen | ROC-AUC | 0.559 / 0.529 / 0.509 (std ≤ 0.019) | 0.817 / 0.787 / 0.766 (std ≤ 0.012) |
+| val_shift | norm. AP | 0.004 / 0.007 / 0.008 (std ≤ 0.007) | 0.021 / 0.030 / 0.030 (std ≤ 0.008) |
+| val_shift | ROC-AUC | 0.555 / 0.546 / 0.543 (std ≤ 0.019) | 0.787 / 0.775 / 0.754 (std ≤ 0.017) |
+| test_etoile (dev) | norm. AP | -0.003 / -0.004 / -0.003 (std ≤ 0.002) | 0.023 / 0.044 / 0.060 (std ≤ 0.015) |
+| test_etoile (dev) | ROC-AUC | 0.468 / 0.468 / 0.474 (std ≤ 0.012) | 0.666 / 0.664 / 0.662 (std ≤ 0.028) |
+| val / val_gen / val_shift | beam top-1 @ 100 ms | 89.9 / 44.1 / 58.7 % | 89.2 / 82.6 / 81.0 % |
+| — | best epoch (of run) | [12, 28, 36] of [21, 37, 45] | [30, 25, 18] of [39, 34, 27] |
+| — | **selection score (pre-registered)** | **0.1399 ± 0.0045** | **0.1415 ± 0.0070** |
 
-train_gen is what makes any transfer possible: trained on the canyon alone, the TCN is at
-chance on every other scene (ROC-AUC ≈ 0.5) and its beam re-ranking collapses, while it fits
-the canyon better (val +0.05–0.07). **The selection score barely sees this** (0.134 vs
-0.142): the equal-weight mean of normalized AP is dominated by val, whose values are 5–10×
-larger than those of the shifted splits. The rule stays as registered for this phase; a
-rule that weights the splits equally in rank or caps val's share should be fixed before the
-next round (see 7.9).
+**Under the pre-registered rule the two training sets tie** (Δ 0.0016, a fraction of the
+seed spread). **The generalization evidence favours train + train_gen without ambiguity.**
+Trained on the canyon alone, the TCN is at chance on every other scene, on every seed:
+ROC-AUC 0.47–0.56 and normalized AP ≤ 0.008 on val_gen, val_shift and test_etoile (dev).
+Its beam re-ranking also collapses there (top-1 44 % on val_gen vs 83 %). It fits the canyon
+better (val normalized AP +0.08–0.09), and that alone makes up its whole selection score.
+train_gen is what makes off-canyon skill possible (ROC-AUC 0.75–0.82). **The model kept is
+`tcn_gen`.**
 
-### 7.8 Why CNN+GRU underperforms
+### 7.8 Flaw in the selection rule, and a corrected rule (declared after this result)
+
+**Flaw.** The pre-registered score is the arithmetic mean of onset normalized AP over val,
+val_gen and val_shift. Those values differ by an order of magnitude: about 0.3–0.4 on the
+canyon, 0.05–0.09 on the generated scenes and 0.02–0.07 on munich. So the mean is set
+almost entirely by val. A model can trade *all* off-canyon skill for a few points on val and
+keep its score: tcn_canyon gains 0.088 on val and loses 0.072 + 0.021 elsewhere, which moves
+the mean by only −0.0016. The rule is nearly blind to the generalization it was meant to select for.
+
+**Corrected rule** — a change made on 2026-12-22, **after** seeing this result, for future
+decisions; the decisions above stay recorded under the pre-registered rule. Score = the
+**geometric mean over the selection splits of the per-split onset normalized AP** (mean over
+the 3 horizons), each floored at 0.001:
+
+- it is scale-free, so a relative change on any split counts the same, whatever that
+  split's level;
+- a split at chance drives the score towards 0 (the floor makes the penalty finite and the
+  same for every chance-level split);
+- it needs no reference model.
+
+The worst split is reported beside it as a diagnostic. It isn't the score, because one
+small, noisy split (munich: 6 runs, seed std ≈ 0.01) would decide alone. Normalizing each
+split by a reference model (e.g. the relative-only LightGBM) was rejected: it makes the
+score depend on the reference's own noise and choices.
+
+Ranking of every model under each rule (`compare2.py --rules`; LightGBM: 3-seed means):
+
+| model | training data | val | val_gen | val_shift | pre-registered (mean) | **corrected (geometric mean)** | worst split |
+|---|---|---|---|---|---|---|---|
+| lgb_all | train + train_gen (ref.) | 0.292 | 0.087 | 0.068 | 0.1492 | **0.1202** | 0.0682 |
+| tcn_gen | train + train_gen | 0.325 | 0.072 | 0.027 | 0.1415 ± 0.0070 | **0.0848 ± 0.0074** | 0.0270 ± 0.0069 |
+| gru_gen | train + train_gen | 0.273 | 0.067 | 0.032 | 0.1239 ± 0.0072 | **0.0830 ± 0.0099** | 0.0322 ± 0.0101 |
+| cnngru_gen | train + train_gen | 0.257 | 0.052 | 0.029 | 0.1128 ± 0.0023 | **0.0717 ± 0.0097** | 0.0290 ± 0.0118 |
+| lgb_relative_only | train + train_gen (ref.) | 0.185 | 0.059 | 0.030 | 0.0913 | **0.0690** | 0.0301 |
+| tcn_canyon | train (canyon) | 0.413 | 0.000 | 0.006 | 0.1399 ± 0.0045 | **0.0124 ± 0.0039** | 0.0002 ± 0.0003 |
+
+Under the corrected rule the canyon-only TCN drops from a tie to last (0.012, vs 0.085).
+LightGBM with all features ranks first by a margin larger than any seed spread. TCN and
+GRU tie (0.085 ± 0.007 vs 0.083 ± 0.010); both beat CNN+GRU and the relative-only LightGBM
+by about one to two seed stds. Two consequences:
+(a) among the stage-2 architectures, the TCN choice (§7.1) holds but is no longer clear-cut
+against the GRU;
+(b) the absolute-input LightGBM is the strongest model on generalization, so absolute inputs
+are not the liability §5 assumed.
+From now on, early stopping and model selection should use the corrected score; this needs
+a code change in `stage2.selection_score`, which hasn't been made yet.
+
+### 7.9 Why CNN+GRU underperforms
 
 ![stage-2 learning curves](../beam/figures/phase1_4_stage2_learning_curves.png)
 
@@ -578,33 +633,29 @@ map is seen at 20 ms (the skipped steps' scalars are appended), which may also c
 the fast serving-SNR dynamics. The gap is
 3 seed stds on the selection score and is consistent over all three seeds.
 
-### 7.9 Next steps for the TCN (priority order)
+### 7.10 Next steps (priority order)
 
-1. **Open-area scene types in train_gen.** The one lever with a measured large effect is
-   scene diversity (7.7: chance → ROC-AUC 0.75–0.82 on unseen scenes), and the remaining
-   failure is on the open, non-canyon geometries (munich, etoile: ROC-AUC 0.66–0.79).
-   Caveat to decide first: adding roundabouts / plazas makes test_etoile_final an
-   in-distribution scene type instead of an unseen one (the generator excludes them on
-   purpose, §10 of phase1-data.md); the open types added must differ from etoile, or the
-   final test's meaning changes. Generation cost ≈ the train_gen run (Kaggle, ~6 h on 2 GPUs).
-2. **Self-supervised pretraining** (next-sweep prediction, already implemented:
-   `--pretrain N`). Cheap (one Kaggle version, TCN × 3 seeds), it is the pre-registered
-   with/without comparison, and it targets the over-fitting seen in 7.8. Expected gain is
-   uncertain; run it together with step 1's data when available.
-3. **Few-shot site adaptation on munich** (`beam/model/adapt.py`: fine-tune on run 0,
-   evaluate on runs 1–5; and one val_gen scene). Measures how much of the val_shift gap
-   one run of site data closes — the most direct remedy for the weakest split, and cheap.
-   Its result is reported beside the selection, not used for it (munich is a selection
-   split).
-4. **Augmentation ablation** (noise / offset / stretch / dropped sweeps, `--aug-off`): 4 ×
-   3 seeds. Diagnostic: it tells which augmentation carries the transfer, but improves the
-   model only if a part turns out harmful.
-5. **Conformal calibration** (`beam/model/conformal.py`, calibrated on val): needed for the
-   xApp's guarantees, but it does not change the ranking or the transfer; do it once, on the
-   final model, before test_etoile_final. Note the val→shift false-alarm drift in 7.3: a
-   val-calibrated set will under-cover on new scenes, which is itself worth reporting.
-
-Outside this list, two results point at cheap checks: LightGBM with absolute features
-transfers better than every relative-input model (7.6), so the planned `--absolute` TCN
-ablation should run early; and the selection rule's val dominance (7.7) should be revised
-before the next model comparison.
+1. **Adopt the corrected rule in the code** (`stage2.selection_score` for early stopping,
+   `compare2.py` for selection), and re-select the stopping epoch where it changes the
+   outcome. It is a cheap and necessary precondition for every comparison below, which
+   would otherwise reward canyon fit over transfer.
+2. **TCN with absolute inputs** (`--absolute`, × 3 seeds, one Kaggle version). Under the
+   corrected rule the absolute-feature LightGBM leads clearly (0.120 vs 0.085), mostly on
+   munich (0.068 vs 0.027). This is the most direct test of whether the inputs, rather than
+   the architecture, limit transfer.
+3. **Open-area scene types in train_gen.** Scene diversity is the one lever with a measured
+   large effect (7.7: chance → ROC-AUC 0.75–0.82 on unseen scenes). Decide first: the new
+   types must differ from etoile (roundabouts and open plazas stay excluded, §10 of
+   phase1-data.md), or test_etoile_final stops being an unseen-scene test. Generation
+   ≈ 6 h on Kaggle with 2 GPUs.
+4. **Self-supervised pretraining** (`--pretrain N`): the pre-registered with/without
+   comparison. It targets the over-fitting of 7.9, and it is cheap; best run on step 3's
+   data.
+5. **Few-shot site adaptation on munich** (`beam/model/adapt.py`): how much of the munich gap
+   one run of site data closes. It is reported beside the selection, never used for it,
+   because munich is a selection split.
+6. **Augmentation ablation** (`--aug-off`, 4 parts × 3 seeds): diagnostic; it helps only if a
+   part turns out harmful.
+7. **Conformal calibration** (`beam/model/conformal.py`, on val) once, on the final model,
+   before test_etoile_final. Expect under-coverage on new scenes, given the val → shift
+   false-alarm drift of 7.3.
