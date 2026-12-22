@@ -103,6 +103,12 @@ def parse(argv=None):
     ap.add_argument("--train-splits", nargs="+", default=None, choices=TRAIN_SPLITS,
                     help="ablation: train on these splits only (default: all available "
                          "of TRAIN_SPLITS); selection and evaluation splits are unchanged")
+    ap.add_argument("--target", default="exact", choices=["exact", "window"],
+                    help="drop target: exact = in drop at t+h (default); window = a drop onset "
+                         "in (t, t+h], with --tol steps of ignored band around it")
+    ap.add_argument("--tol", type=int, default=0, choices=[0, 1, 2],
+                    help="--target window: onsets within this many steps outside the window "
+                         "are ignored in training")
     ap.add_argument("--select-rule", default=SELECT_RULE, choices=SELECT_RULES,
                     help="early stopping / selection rule (default: the corrected geometric "
                          "mean; 'mean' = the pre-registered rule of the first stage-2 round)")
@@ -126,6 +132,7 @@ def parse(argv=None):
                     f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
                     f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
                     f"{f'_r{a.runs}' if a.runs and not a.quick else ''}"
+                    f"{f'_win{a.tol}' if a.target == 'window' else ''}"
                     f"{train_suffix(a.train_splits)}"
                     f"{'_geo' if a.select_rule == 'geometric' else ''}")
     return a, aug_off, tag

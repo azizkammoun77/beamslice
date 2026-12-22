@@ -112,6 +112,27 @@ def test_augmented_clips_are_physical():
     assert torch.isfinite(x).all() and torch.isfinite(tg["snr"]).all()
 
 
+def test_window_target_matches_split():
+    """Onset-window target (no augmentation): torch path = Split.onset_within; the
+    tolerance band only zeroes weights of negatives, never flips a label."""
+    sp, bank = _val()
+    sel = _pick(sp)
+    idx = torch.from_numpy(sp.index[sel])
+    try:
+        Q.TARGET = "window"
+        for tol in (0, 2):
+            Q.WINDOW_TOL = tol
+            _, tg, _ = Q.batch(bank, idx)
+            for j, h in enumerate(D.HORIZONS_MS):
+                ref = sp.onset_within(h)[sel]
+                assert np.array_equal(tg["drop"][:, j].numpy(), ref), (tol, h)
+                w = tg["drop_w"][:, j].numpy()
+                assert np.all(w[ref == 1] == 1)
+                if tol == 0:
+                    assert np.all(w == 1)
+    finally:
+        Q.TARGET, Q.WINDOW_TOL = "exact", 0
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

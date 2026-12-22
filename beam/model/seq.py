@@ -37,6 +37,9 @@ REL_SCALE = 10.0
 H_STEPS = tuple(D.h_steps(h) for h in D.HORIZONS_MS)
 MAX_H = max(H_STEPS)
 TOPK = 12                 # candidate beams for the re-ranking head (stage-1 choice)
+TARGET = "exact"          # drop target: "exact" = in drop at t+h; "window" = a drop onset in
+WINDOW_TOL = 0            # (t, t+h], onsets within WINDOW_TOL steps outside it ignored (stage2
+                          # --target / --tol set both)
 SWEEP_MS = D.SWEEP_MS     # sweep period of the measurements (reduced_sweep.py sets it
                           # for evaluation; tss stays scaled by D.SWEEP_MS as in training)
 
@@ -257,10 +260,34 @@ def targets(bank, idx, m):
         out["in_cand"].append((cand == b[:, None]).any(1))
         out["d_serv"].append(m["raw_serv"][:, i_now + h] - sv_now)
         out["d_best"].append(bank.best_snr[r, rt, u] + m["offset"] - sw_now)
-    return dict(drop=torch.stack(out["drop"], 1), beam=torch.stack(out["beam"], 1),
+    extra = {}
+    if TARGET == "window":
+        w = [window_target(bank, r, u, m["real"][:, i_now], m["s"], h, WINDOW_TOL)
+             for h in H_STEPS]
+        out["drop"] = [y for y, _ in w]
+        extra["drop_w"] = torch.stack([wt for _, wt in w], 1)
+    return dict(**extra, drop=torch.stack(out["drop"], 1), beam=torch.stack(out["beam"], 1),
                 in_cand=torch.stack(out["in_cand"], 1),
                 snr=torch.cat([torch.stack(out["d_serv"], 1), torch.stack(out["d_best"], 1)], 1),
                 cand=cand, serving_now=sv_now, best_now=sw_now)
+
+
+def window_target(bank, r, u, t_now, s, h, tol):
+    """Onset-window target and loss weight for horizon h (clip steps; real offsets scaled
+    by the stretch s): y = 1 if a drop onset (label 0 -> 1) falls at a real step in
+    (t, t + round(h*s)]; weight 0 (ignored) for a negative with an onset within `tol`
+    steps outside the window, in (t + h, t + h + tol] or (t - tol, t]."""
+    s = s.to(t_now.device).double()
+    K = int(np.ceil((MAX_H + tol) * STRETCH[1])) + 1
+    off = torch.arange(-tol + 1, K + 1, device=t_now.device)
+    j = (t_now[:, None] + off[None, :]).clamp(1, bank.T - 1)
+    on = (bank.drop[r[:, None], j, u[:, None]] == 1) & (bank.drop[r[:, None], j - 1, u[:, None]] == 0)
+    hi = torch.round(h * s)[:, None]
+    hi_t = torch.round((h + tol) * s)[:, None]
+    o = off[None, :].double()
+    pos = (on & (o >= 1) & (o <= hi)).any(1)
+    near = (on & (((o > hi) & (o <= hi_t)) | (o <= 0))).any(1)
+    return pos.float(), torch.where(pos | ~near, 1.0, 0.0).to(pos.device)
 
 
 def next_sweep_target(m):

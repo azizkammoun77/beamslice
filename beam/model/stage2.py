@@ -186,7 +186,12 @@ def masked_beam_logits(logits, cand):
 
 
 def task_loss(out, tg):
-    l_drop = Fn.binary_cross_entropy_with_logits(out["drop"], tg["drop"])
+    if "drop_w" in tg:            # onset-window target: tolerance band ignored
+        w = tg["drop_w"]
+        l_drop = (Fn.binary_cross_entropy_with_logits(out["drop"], tg["drop"], weight=w,
+                                                      reduction="sum") / w.sum().clamp(min=1))
+    else:
+        l_drop = Fn.binary_cross_entropy_with_logits(out["drop"], tg["drop"])
     lg = masked_beam_logits(out["beam"], tg["cand"])
     ok = tg["in_cand"]
     l_beam = (Fn.cross_entropy(lg[ok], tg["beam"][ok]) if ok.any()
@@ -282,6 +287,9 @@ def evaluate_all(net, S, absolute):
             r = M.evaluate(sp, h, tg, dn, p[:, j], thr[h], True, ranked=rk[:, j],
                            serving_pred=sv[:, j], best_pred=bs[:, j])
             r["blockage"]["onset"]["norm_ap"] = norm_ap(tg["drop"][dn == 0], p[dn == 0, j])
+            # onset-window metric (a drop onset in (t, t+h], not in drop at t), every model
+            r["blockage"]["window"] = dict(norm_ap=norm_ap(sp.onset_within(h)[dn == 0],
+                                                           p[dn == 0, j]))
             res.setdefault(n, {})[h] = r
     return res, pred
 
@@ -419,6 +427,7 @@ def main(argv=None):
     if todo:
         log(f"device {DEVICE}" + (f" ({torch.cuda.get_device_name(DEVICE)})"
                                   if DEVICE.type == "cuda" else f", {THREADS} threads"))
+        Q.TARGET, Q.WINDOW_TOL = a.target, a.tol      # drop target used in training
         S = load_all(a.quick, a.absolute, a.train_splits, a.runs)
         hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
                      patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
@@ -434,6 +443,7 @@ def main(argv=None):
                       train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
                       select_rule=runspec.SELECT_RULE_TEXT[a.select_rule],
                       select_rule_id=a.select_rule,
+                      target=a.target, tol=a.tol,
                       hyper=hyper)
         tags = dict(stage=2, model=a.model, inputs="absolute" if a.absolute else "relative",
                     train_data=T.train_data(S["train"]), pretrained="yes" if a.pretrain else "no",

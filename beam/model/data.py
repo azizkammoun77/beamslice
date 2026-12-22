@@ -125,6 +125,20 @@ class Split:
                     best_snr=self.gather("best_snr", k),
                     beam_snr=self.gather("beam_snr", k))
 
+    def onset_within(self, h_ms):
+        """Onset-window target: a drop onset (label 0 -> 1) at some step in (t, t+h]."""
+        k = h_steps(h_ms)
+        out = []
+        for r, d in enumerate(self.runs):
+            lab = d["drop"].astype(np.int32)
+            on = np.zeros_like(lab)
+            on[1:] = (lab[1:] == 1) & (lab[:-1] == 0)
+            cs = np.cumsum(on, axis=0)
+            m = self.index[:, 0] == r
+            u, t = self.index[m, 1], self.index[m, 2]
+            out.append(cs[t + k, u] - cs[t, u] > 0)
+        return np.concatenate(out).astype(np.uint8)
+
     def drop_now(self):
         """Ground-truth drop state at t: defines the onset subset (drop_now == 0)."""
         return self.gather("drop", 0)

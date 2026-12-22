@@ -845,3 +845,22 @@ this little data it is not separable from the TCN with one seed. A full CPU run 
 about 10 h per seed (≈ 15–20 min per epoch at 4 threads), over the 3 h local limit, so the
 comparison is a Kaggle run: `SPECS = ['tcnx']`, 3 seeds, against `tcn_gen_geo` (Kaggle
 version 4, same rule and data).
+
+### 7.14 Onset-window target (flag, smoke-tested only)
+
+`stage2.py --target window --tol K`. The drop target for horizon h becomes "a drop onset
+(label 0 → 1) at some step in (t, t+h]" instead of "in drop at t+h".
+- **Tolerance in training only:** a negative whose onset falls within K steps outside the
+  window, in (t+h, t+h+K] or (t−K, t], gets loss weight 0. Labels are never flipped. K = 2
+  ignores ≈ 0.5 % of the samples.
+- **Rates** (one val run): positives are 1.1 / 2.2 / 3.2 % at 100 / 200 / 300 ms. The exact target is 9 %
+  (it includes ongoing drops).
+- **Tests:** the torch target equals the numpy reference `Split.onset_within` without
+  augmentation (`test_window_target_matches_split`).
+- **Evaluation and selection:** every model now also reports the window metric (onset
+  normalized AP of the window target, not in drop at t: `blockage.window` in the result
+  files). Selection still uses the exact-at-t+h onset metric, so both targets are judged by
+  the same yardstick.
+- **Smoke test:** `--quick`, 2 epochs; tag `tcn_quick_win2_gen_geo`. It trains, and both
+  metrics are written. No conclusion at that size. The comparison is a Kaggle run:
+  `SPECS = ['tcn --target window --tol 2']`, 3 seeds, against `tcn_gen_geo`.
