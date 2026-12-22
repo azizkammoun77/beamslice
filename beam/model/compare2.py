@@ -12,6 +12,7 @@ test_etoile_final is never loaded).
 - Selection score per seed; pairwise model differences vs the seed spread.
 - CPU inference latency (one UE, and per sample at 8 / 64 UEs), 1 and THREADS threads.
 - Learning curves (selection score, train loss, per split) from the per-seed histories.
+- End-to-end proactive beam switching (proactive.py) for every model compared.
 - --lgb: LightGBM refit (seed 0, all features and relative-only, the stage-1 params) on
   the same training splits, for the recall-vs-false-alarm rows.
 
@@ -507,7 +508,7 @@ def main(argv=None):
     cfg0 = F_by_tag[a.tags[0]][a.seeds[0]]["config"]
     out = dict(tags=a.tags, seeds=a.seeds, select_splits=cfg0["select_splits"],
                fa_targets=FA_TARGETS, models={})
-    S = None
+    S, P_all = None, {}
     if not a.no_events or a.lgb:
         S = S2.load_all(False, False)
     for t, F in F_by_tag.items():
@@ -521,6 +522,7 @@ def main(argv=None):
                        for s in a.seeds for n in S["eval"] for j, h in enumerate(D.HORIZONS_MS))
             log(f"{t}: CPU re-inference vs result files, max |d norm AP| = {diff:.2e}")
             ev = event_rows(S, P)
+            P_all[t] = P
         sc = selection(F)
         out["models"][t] = dict(
             model=cfg["model"], absolute=cfg["absolute"], train_splits=cfg["train_splits"],
@@ -547,6 +549,12 @@ def main(argv=None):
         out["lgb_events"] = {g: {n: {h: {f"curve@{fa:g}": recall_at(
             event_curve(S[n][0], h, L[g][n][0][:, j]), fa) for fa in FA_TARGETS}
             for j, h in enumerate(D.HORIZONS_MS)} for n in S["eval"]} for g in L}
+        P_all["lgb_all"] = {0: L["all"]}
+    if P_all:   # end-to-end proactive beam switching, the standard metric (§7.11)
+        import proactive
+        res = proactive.evaluate(S, P_all)
+        json.dump(res, open(os.path.join(OUT, f"proactive_{a.name}.json"), "w"), indent=1)
+        log(f"wrote proactive_{a.name}.json (print: proactive.py --report --name {a.name})")
     path = os.path.join(OUT, f"stage2_compare_{a.name}.json")
     json.dump(out, open(path, "w"), indent=1, default=float)
     log(f"wrote {path}")

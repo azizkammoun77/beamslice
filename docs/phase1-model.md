@@ -433,7 +433,8 @@ LightGBM = the 3-seed reference on the same training splits.
 ### 7.3 Event recall at a false-alarm budget
 
 Descriptive curves (threshold swept on each split), then the deployable variant for the
-TCN: thresholds fixed on val for 1 and 5 false alarms/UE-min, applied unchanged.
+TCN and LightGBM (all features): thresholds fixed on val for 1 and 5 false alarms/UE-min
+(per seed), applied unchanged; realized false alarms/UE-min beside each recall.
 
 | split | h ms | TCN @1 | GRU @1 | CNN+GRU @1 | LGB all @1 | LGB rel. @1 | TCN @5 | GRU @5 | CNN+GRU @5 | LGB all @5 | LGB rel. @5 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -456,26 +457,26 @@ TCN: thresholds fixed on val for 1 and 5 false alarms/UE-min, applied unchanged.
 | test_etoile (dev) | 200 | 10 ± 3 | 8 ± 4 | 7 ± 2 | 20 | 18 | 20 ± 0 | 20 ± 2 | 18 ± 2 | 23 | 22 |
 | test_etoile (dev) | 300 | 6 ± 2 | 3 ± 1 | 3 ± 1 | 6 | 9 | 10 ± 1 | 13 ± 2 | 8 ± 1 | 17 | 16 |
 
-| split | h ms | recall @ val-1 | FA/min | recall @ val-5 | FA/min |
-|---|---|---|---|---|---|
-| val | 100 | 14 ± 0 | 0.1 ± 0.1 | 33 ± 4 | 1.4 ± 0.3 |
-| val | 200 | 17 ± 2 | 0.8 ± 0.1 | 31 ± 2 | 2.8 ± 0.3 |
-| val | 300 | 6 ± 1 | 0.7 ± 0.2 | 17 ± 1 | 3.2 ± 0.4 |
-| val_gen | 100 | 13 ± 1 | 0.4 ± 0.2 | 24 ± 2 | 3.2 ± 0.7 |
-| val_gen | 200 | 13 ± 0 | 2.1 ± 0.3 | 20 ± 2 | 5.7 ± 0.4 |
-| val_gen | 300 | 7 ± 1 | 2.1 ± 0.2 | 15 ± 1 | 6.6 ± 0.2 |
-| val_shift | 100 | 8 ± 1 | 0.4 ± 0.1 | 13 ± 1 | 2.0 ± 0.3 |
-| val_shift | 200 | 11 ± 1 | 1.4 ± 0.3 | 13 ± 1 | 3.6 ± 0.6 |
-| val_shift | 300 | 6 ± 0 | 0.9 ± 0.1 | 11 ± 1 | 3.1 ± 0.6 |
-| test_seen | 100 | 20 ± 1 | 0.4 ± 0.1 | 44 ± 3 | 1.0 ± 0.2 |
-| test_seen | 200 | 26 ± 3 | 0.8 ± 0.0 | 41 ± 1 | 2.1 ± 0.3 |
-| test_seen | 300 | 9 ± 3 | 0.6 ± 0.1 | 25 ± 3 | 2.3 ± 0.3 |
-| test_cars | 100 | 16 ± 1 | 0.1 ± 0.1 | 34 ± 0 | 1.1 ± 0.2 |
-| test_cars | 200 | 21 ± 2 | 0.7 ± 0.0 | 36 ± 2 | 1.9 ± 0.1 |
-| test_cars | 300 | 8 ± 3 | 0.5 ± 0.1 | 17 ± 1 | 2.1 ± 0.4 |
-| test_etoile (dev) | 100 | 13 ± 2 | 0.2 ± 0.1 | 22 ± 1 | 0.9 ± 0.6 |
-| test_etoile (dev) | 200 | 13 ± 1 | 1.2 ± 0.2 | 20 ± 0 | 3.0 ± 0.4 |
-| test_etoile (dev) | 300 | 6 ± 2 | 1.0 ± 0.2 | 13 ± 1 | 5.6 ± 0.9 |
+| split | h ms | TCN recall @ val-1 | FA/min | LGB all @ val-1 | FA/min | TCN recall @ val-5 | FA/min | LGB all @ val-5 | FA/min |
+|---|---|---|---|---|---|---|---|---|---|
+| val | 100 | 14 ± 0 | 0.1 ± 0.1 | 10 | 0.0 | 33 ± 4 | 1.4 ± 0.3 | 26 | 2.0 |
+| val | 200 | 17 ± 2 | 0.8 ± 0.1 | 12 | 0.6 | 31 ± 2 | 2.8 ± 0.3 | 27 | 2.1 |
+| val | 300 | 6 ± 1 | 0.7 ± 0.2 | 6 | 0.5 | 17 ± 1 | 3.2 ± 0.4 | 19 | 3.1 |
+| val_gen | 100 | 13 ± 1 | 0.4 ± 0.2 | 12 | 0.1 | 24 ± 2 | 3.2 ± 0.7 | 24 | 3.3 |
+| val_gen | 200 | 13 ± 0 | 2.1 ± 0.3 | 12 | 0.7 | 20 ± 2 | 5.7 ± 0.4 | 19 | 3.1 |
+| val_gen | 300 | 7 ± 1 | 2.1 ± 0.2 | 8 | 1.6 | 15 ± 1 | 6.6 ± 0.2 | 15 | 5.6 |
+| val_shift | 100 | 8 ± 1 | 0.4 ± 0.1 | 7 | 0.0 | 13 ± 1 | 2.0 ± 0.3 | 21 | 1.9 |
+| val_shift | 200 | 11 ± 1 | 1.4 ± 0.3 | 7 | 0.4 | 13 ± 1 | 3.6 ± 0.6 | 13 | 2.0 |
+| val_shift | 300 | 6 ± 0 | 0.9 ± 0.1 | 3 | 0.6 | 11 ± 1 | 3.1 ± 0.6 | 9 | 2.3 |
+| test_seen | 100 | 20 ± 1 | 0.4 ± 0.1 | 23 | 0.3 | 44 ± 3 | 1.0 ± 0.2 | 33 | 1.3 |
+| test_seen | 200 | 26 ± 3 | 0.8 ± 0.0 | 21 | 0.7 | 41 ± 1 | 2.1 ± 0.3 | 35 | 2.3 |
+| test_seen | 300 | 9 ± 3 | 0.6 ± 0.1 | 11 | 0.5 | 25 ± 3 | 2.3 ± 0.3 | 27 | 3.0 |
+| test_cars | 100 | 16 ± 1 | 0.1 ± 0.1 | 10 | 0.0 | 34 ± 0 | 1.1 ± 0.2 | 28 | 1.3 |
+| test_cars | 200 | 21 ± 2 | 0.7 ± 0.0 | 11 | 0.4 | 36 ± 2 | 1.9 ± 0.1 | 29 | 1.0 |
+| test_cars | 300 | 8 ± 3 | 0.5 ± 0.1 | 3 | 0.3 | 17 ± 1 | 2.1 ± 0.4 | 20 | 2.0 |
+| test_etoile (dev) | 100 | 13 ± 2 | 0.2 ± 0.1 | 14 | 0.0 | 22 ± 1 | 0.9 ± 0.6 | 26 | 1.1 |
+| test_etoile (dev) | 200 | 13 ± 1 | 1.2 ± 0.2 | 17 | 0.1 | 20 ± 0 | 3.0 ± 0.4 | 23 | 1.4 |
+| test_etoile (dev) | 300 | 6 ± 2 | 1.0 ± 0.2 | 4 | 0.2 | 13 ± 1 | 5.6 ± 0.9 | 17 | 4.1 |
 
 At a fixed val threshold the false-alarm rate roughly doubles on the generated scenes
 (val_gen 2.1 instead of 0.8 FA/min at 200 ms) and warns only 7–13 % of their drops at the
@@ -659,3 +660,90 @@ the fast serving-SNR dynamics. The gap is
 7. **Conformal calibration** (`beam/model/conformal.py`, on val) once, on the final model,
    before test_etoile_final. Expect under-coverage on new scenes, given the val → shift
    false-alarm drift of 7.3.
+
+### 7.11 End-to-end: proactive beam switching (standard metric for every model)
+
+`beam/model/proactive.py`, also run by `compare2.py` for every model compared. Per UE,
+10 ms steps; served SNR = true SNR of the beam in use.
+
+- **Reactive baseline:** the dataset's serving beam, the best beam of the latest SSB sweep
+  (20 ms); it switches only after a sweep has measured the change.
+- **Proactive:** an alarm at t (threshold fixed on val for 1 or 5 FA/UE-min, horizon h)
+  switches to the model's predicted best beam at t+h (top-1 of the re-ranking head;
+  LightGBM, which has no beam head, takes the best held-sweep beam other than the serving
+  one), from t+1 through t+h; otherwise reactive.
+- **Outage:** served SNR below R(t) − 10 dB, R the blockage label's reference.
+  **Oracle:** the true best beam at every step, the ceiling of any beam-switching policy.
+
+h = 100 ms shown; 200 and 300 ms are in `proactive_gen.json` and gain on no split either. Avoided = % of reactive outage events with no proactive outage step.
+
+| split | reactive outage ms/UE-min | policy | outage events avoided % | SNR gain in blockage dB | SNR change outside dB | outage saved ms/UE-min |
+|---|---|---|---|---|---|---|
+| val | 5428 | oracle | 34.8 | +0.11 | +0.02 | +45 |
+| | | TCN @ val-1 | 0.0 ± 0.0 | -0.35 ± 0.09 | -0.06 ± 0.01 | -137 ± 13 |
+| | | TCN @ val-5 | 1.5 ± 0.6 | -0.31 ± 0.02 | -0.09 ± 0.01 | -219 ± 15 |
+| | | LGB all @ val-1 | 1.3 | -7.70 | -0.07 | -168 |
+| | | LGB all @ val-5 | 1.8 | -8.63 | -0.17 | -397 |
+| val_gen | 5156 | oracle | 39.6 | +0.14 | +0.03 | +75 |
+| | | TCN @ val-1 | 0.4 ± 0.1 | -0.83 ± 0.15 | -0.09 ± 0.01 | -240 ± 18 |
+| | | TCN @ val-5 | 0.6 ± 0.1 | -1.06 ± 0.11 | -0.16 ± 0.00 | -414 ± 11 |
+| | | LGB all @ val-1 | 0.2 | -5.31 | -0.14 | -328 |
+| | | LGB all @ val-5 | 0.9 | -6.12 | -0.27 | -688 |
+| val_shift | 1593 | oracle | 49.7 | +0.28 | +0.02 | +37 |
+| | | TCN @ val-1 | 0.0 ± 0.0 | -1.71 ± 0.15 | -0.03 ± 0.00 | -91 ± 11 |
+| | | TCN @ val-5 | 0.5 ± 0.2 | -1.70 ± 0.24 | -0.06 ± 0.00 | -160 ± 9 |
+| | | LGB all @ val-1 | 0.0 | -3.19 | -0.03 | -80 |
+| | | LGB all @ val-5 | 2.1 | -4.10 | -0.08 | -258 |
+| test_seen | 5072 | oracle | 35.3 | +0.11 | +0.02 | +42 |
+| | | TCN @ val-1 | 0.0 ± 0.0 | -0.34 ± 0.04 | -0.06 ± 0.01 | -132 ± 17 |
+| | | TCN @ val-5 | 0.2 ± 0.3 | -0.35 ± 0.04 | -0.09 ± 0.00 | -192 ± 5 |
+| | | LGB all @ val-1 | 0.5 | -6.62 | -0.09 | -178 |
+| | | LGB all @ val-5 | 1.6 | -7.46 | -0.17 | -373 |
+| test_cars | 4070 | oracle | 34.3 | +0.15 | +0.01 | +26 |
+| | | TCN @ val-1 | 0.0 ± 0.0 | -0.57 ± 0.11 | -0.04 ± 0.01 | -106 ± 14 |
+| | | TCN @ val-5 | 0.2 ± 0.4 | -0.58 ± 0.06 | -0.06 ± 0.00 | -181 ± 13 |
+| | | LGB all @ val-1 | 0.0 | -8.21 | -0.06 | -126 |
+| | | LGB all @ val-5 | 0.7 | -9.28 | -0.15 | -311 |
+| test_etoile (dev) | 16257 | oracle | 3.5 | +0.21 | +0.03 | +44 |
+| | | TCN @ val-1 | 0.0 ± 0.0 | -6.21 ± 0.48 | -0.24 ± 0.04 | -378 ± 61 |
+| | | TCN @ val-5 | 0.0 ± 0.0 | -7.97 ± 0.28 | -0.41 ± 0.01 | -670 ± 6 |
+| | | LGB all @ val-1 | 0.0 | -4.93 | -0.15 | -260 |
+| | | LGB all @ val-5 | 0.0 | -7.35 | -0.48 | -780 |
+
+**Findings.**
+- **Proactive switching loses against the reactive baseline on every split, both budgets,
+  every horizon** (at 100 ms: outage +80 to +780 ms/UE-min, SNR −0.3 to −9 dB during
+  blockages).
+  The predicted beam is held for h steps, while the reactive rule re-tracks the best beam
+  every 20 ms; any wrong prediction costs.
+- **The ceiling is small.** A labelled blockage is a drop of the best beam itself, so no
+  beam of this cell avoids it. Even the oracle gains only +0.1 to +0.3 dB in blockages and
+  saves 26–75 ms/UE-min out of 1600–16000 (≤ 2.3 %). Its "avoided" events (35–50 %;
+  3.5 % on etoile) are short stale-beam outages of a few steps.
+- **This metric cannot show the value of drop prediction in this simulator.** The reactive
+  baseline is near-oracle because its sweep is every 20 ms on the unquantized channel. The
+  value of a drop warning has to come from an action that a beam switch inside one cell
+  cannot provide: rate/MCS back-off, buffering, or a switch to another cell/TRP. Each needs
+  either a link-level model or multi-cell data.
+- The metric stays in `compare2.py` as a guard (a model must not lose here), with the
+  oracle beside it.
+
+**Conclusion.** Within one cell, a drop of the best beam cannot be avoided by beam
+switching: every beam is below the threshold. The 20 ms reactive tracking is near-oracle
+(≤ 2.3 % of outage time saved by a perfect beam choice). The value of the drop warning is
+therefore in other actions:
+
+1. **The phase-2 slicing xApp:** pre-transmit and prioritise URLLC traffic before the
+   outage, packet duplication, rate adaptation.
+2. **Multi-cell:** a proactive handover, or dual connectivity, to a second gNB that sees
+   the UE from a different angle.
+3. **Measurement overhead reduction:** sweeping less often with a beam predictor, the
+   actual goal of 3GPP BM-Case2.
+
+**Next steps for the end-to-end metric.**
+
+1. **Reduced sweep** (local, next): with the beam predictor, sweep every 40 / 80 / 160 ms
+   instead of 20 ms. Report beam top-1 and SNR loss vs the oracle, and the sweep overhead
+   saved, compared with the reactive baseline at the same sweep period.
+2. **Two-gNB scenario** (later): a second gNB on the other side of the street or at
+   another corner, so that blockage avoidance by handover becomes measurable.
