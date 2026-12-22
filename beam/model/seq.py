@@ -91,6 +91,15 @@ class Bank:
         hi = self.T - 1 - int(np.ceil(MAX_H * STRETCH[1])) - 2
         return i[(i[:, 2] >= lo) & (i[:, 2] <= hi)]
 
+    def group_times(self, rng):
+        """Multi-UE training samples: the jittered times of UE 0 (train_times), each
+        expanded to all U UEs of its run at that same time, group-major [G * U, 3]."""
+        i = self.train_times(rng)
+        i = i[i[:, 1] == 0]
+        g = i[:, None, :].repeat(1, self.U, 1)
+        g[:, :, 1] = torch.arange(self.U)
+        return g.reshape(-1, 3)
+
 
 def clip_real_index(t, n_hist, n_fut, s):
     """Real step of every clip step: [B, n_hist + n_fut]; clip step n_hist-1 is real t.
@@ -110,7 +119,7 @@ def realistic_t(x):
 from runspec import AUG_PARTS  # noqa: E402,F401
 
 
-def measure(bank, idx, aug=False, rng=None, aug_off=()):
+def measure(bank, idx, aug=False, rng=None, aug_off=(), tie=1):
     """Batch of samples -> realistic measurements over the clip (and the horizon).
 
     idx [B, 3] (run, ue, t). Returns dict of clip tensors over L = LEAD + WINDOW + MAX_H
@@ -119,6 +128,9 @@ def measure(bank, idx, aug=False, rng=None, aug_off=()):
     [B, L] (unquantized SNR on the held beam, without noise: the serving target), plus
     real [B, L] (real step of each clip step), s [B], offset [B].
     aug_off: augmentation parts (AUG_PARTS) switched off, for the ablations.
+    tie: samples come in groups of `tie` consecutive rows (the UEs of one run at one time,
+    multi-UE models); the time stretch and the sweep phase are shared within a group (one
+    clock, one gNB sweep), offset / noise / dropped sweeps stay per UE. tie=1: unchanged.
     """
     B = len(idx)
     dev = bank.device                   # the numpy draws are made on the CPU, then moved:
@@ -127,7 +139,7 @@ def measure(bank, idx, aug=False, rng=None, aug_off=()):
     r, u, t = idx[:, 0], idx[:, 1], idx[:, 2]
     n_hist = LEAD + D.WINDOW
     if aug:
-        s = g(rng.uniform(*STRETCH, B))
+        s = g(np.repeat(rng.uniform(*STRETCH, B // tie), tie))
         offset = g(rng.uniform(-OFFSET_DB, OFFSET_DB, B)).float()
         sigma = g(rng.uniform(*NOISE_DB, B)).float()
         p_drop = g(rng.uniform(0, DROP_P, B))
@@ -147,7 +159,7 @@ def measure(bank, idx, aug=False, rng=None, aug_off=()):
     raw = bank.raw[r[:, None], real, u[:, None]] + offset[:, None, None]   # [B, L, 64]
     step = int(round(SWEEP_MS / D.DT_MS))
     if aug:
-        phase = g(rng.integers(0, step, B))
+        phase = g(np.repeat(rng.integers(0, step, B // tie), tie))
         sw = ((torch.arange(L, device=dev)[None, :] + phase[:, None]) % step) == 0
         drop = g(rng.random((B, L))) < p_drop[:, None]
         sw = sw & ~drop
@@ -264,7 +276,9 @@ def next_sweep_target(m):
     return rel, det.float()
 
 
-def batch(bank, idx, aug=False, rng=None, absolute=False, aug_off=()):
+def batch(bank, idx, aug=False, rng=None, absolute=False, aug_off=(), tie=1):
     """(inputs [B, W, F], targets dict, measurement dict) for one batch of samples."""
-    m = measure(bank, idx, aug=aug, rng=rng, aug_off=aug_off)
+    if tie > 1:
+        assert len(idx) % tie == 0
+    m = measure(bank, idx, aug=aug, rng=rng, aug_off=aug_off, tie=tie)
     return step_features(m, absolute), targets(bank, idx, m), m

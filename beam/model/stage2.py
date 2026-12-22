@@ -133,12 +133,36 @@ class GRUTemporal(nn.Module):
         return self.gru(h)[1][0]
 
 
+class CrossUE(nn.Module):
+    """Attention across the UEs of one run at one time step (network-side model): each
+    UE's embedding attends to all U embeddings of its group. No positions, no UE ids:
+    permutation-equivariant over the UEs; every input is a measurement up to t."""
+
+    def __init__(self, heads=4):
+        super().__init__()
+        self.n1, self.n2 = nn.LayerNorm(HID), nn.LayerNorm(HID)
+        self.att = nn.MultiheadAttention(HID, heads, batch_first=True)
+        self.ff = nn.Sequential(nn.Linear(HID, 2 * HID), nn.GELU(), nn.Linear(2 * HID, HID))
+
+    def forward(self, z):                      # [G, U, HID] -> [G, U, HID]
+        h = self.n1(z)
+        z = z + self.att(h, h, h, need_weights=False)[0]
+        return z + self.ff(self.n2(z))
+
+
+MULTI_UE = ("tcnx",)          # models whose samples come in groups of the U UEs of a run
+
+
 class Net(nn.Module):
-    def __init__(self, kind, f_in):
+    def __init__(self, kind, f_in, n_ue=None):
         super().__init__()
         self.enc = CNNEnc(f_in) if kind == "cnngru" else MLPEnc(f_in)
         self.temporal = {"gru": GRUTemporal, "cnngru": GRUTemporal, "tcn": CausalTCN,
-                         "transformer": TinyTransformer}[kind]()
+                         "tcnx": CausalTCN, "transformer": TinyTransformer}[kind]()
+        self.n_ue = n_ue if kind in MULTI_UE else None
+        if kind in MULTI_UE:
+            assert n_ue, "multi-UE models need the number of UEs per run"
+            self.cross = CrossUE()
         nh = len(Q.H_STEPS)
         self.drop = nn.Linear(HID, nh)
         self.beam = nn.Linear(HID, nh * D.N_BEAM)
@@ -147,6 +171,8 @@ class Net(nn.Module):
 
     def forward(self, x):
         z = self.temporal(self.enc(x))
+        if self.n_ue:                          # rows: groups of n_ue UEs, same run and t
+            z = self.cross(z.reshape(-1, self.n_ue, HID)).reshape(-1, HID)
         nh = len(Q.H_STEPS)
         return dict(drop=self.drop(z), beam=self.beam(z).reshape(-1, nh, D.N_BEAM),
                     snr=self.snr(z), next_sweep=self.next_sweep(z), z=z)
@@ -187,9 +213,17 @@ def predict(net, split, bank, absolute, rows=None):
     Returns drop prob [N, 3], ranked beams [N, 3, 3], serving / best SNR [N, 3]."""
     net.eval()
     idx = bank.index if rows is None else bank.index[rows]
+    U, order, eb = getattr(net, "n_ue", None), None, EVAL_BATCH
+    if U:                         # multi-UE: groups of the U UEs of one run and time
+        order = np.lexsort((idx[:, 1].numpy(), idx[:, 2].numpy(), idx[:, 0].numpy()))
+        idx = idx[torch.from_numpy(order)]
+        g = idx.reshape(-1, U, 3)
+        assert len(idx) % U == 0 and (g[:, :, [0, 2]] == g[:, :1, [0, 2]]).all(), \
+            "multi-UE prediction needs every UE of each (run, t)"
+        eb = EVAL_BATCH // U * U
     P, R, S, Bs = [], [], [], []
-    for i in range(0, len(idx), EVAL_BATCH):
-        x, tg, _ = Q.batch(bank, idx[i:i + EVAL_BATCH], absolute=absolute)
+    for i in range(0, len(idx), eb):
+        x, tg, _ = Q.batch(bank, idx[i:i + eb], absolute=absolute)
         out = net(x)
         P.append(torch.sigmoid(out["drop"]))
         lg = masked_beam_logits(out["beam"], tg["cand"])
@@ -198,7 +232,11 @@ def predict(net, split, bank, absolute, rows=None):
         S.append(tg["serving_now"][:, None] + out["snr"][:, :nh])
         Bs.append(tg["best_now"][:, None] + out["snr"][:, nh:])
     cat = lambda a: torch.cat(a).cpu().numpy()  # noqa: E731
-    return cat(P), cat(R), cat(S), cat(Bs)
+    out = cat(P), cat(R), cat(S), cat(Bs)
+    if order is not None:         # back to the order of the rows asked for
+        inv = np.argsort(order)
+        out = tuple(a[inv] for a in out)
+    return out
 
 
 def norm_ap(y, p):
@@ -216,7 +254,10 @@ def selection_score(net, S, absolute, stride=SELECT_STRIDE, rule=runspec.SELECT_
     per = {}
     for n in S["select"]:
         sp, bank = S[n]
-        rows = torch.arange(0, len(bank.index), stride)
+        if getattr(net, "n_ue", None):     # whole groups: every stride-th time step
+            rows = torch.from_numpy(np.flatnonzero(bank.index[:, 2].numpy() % stride == 0))
+        else:
+            rows = torch.arange(0, len(bank.index), stride)
         p, _, _, _ = predict(net, sp, bank, absolute, rows)
         dn = sp.drop_now()[rows.numpy()] == 0
         per[n] = float(np.mean([norm_ap(sp.targets(h)["drop"][rows.numpy()][dn], p[dn, j])
@@ -258,8 +299,10 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if absolute else 0)
-    net = Net(kind, f_in).to(DEVICE)
     bank = S["train_bank"]
+    U = bank.U if kind in MULTI_UE else None        # multi-UE: batches of whole groups
+    net = Net(kind, f_in, U).to(DEVICE)
+    bs = BATCH // U * U if U else BATCH
     hist = []
     info = dict(best_epoch=None, epochs_run=0, stopped="max_epochs", device=str(DEVICE))
 
@@ -280,12 +323,16 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
         best, best_state, bad = -np.inf, None, 0
         for ep in range(n_ep):
             net.train()
-            idx = bank.train_times(rng)
-            idx = idx[torch.from_numpy(rng.permutation(len(idx)))]
+            if U:
+                idx = bank.group_times(rng).reshape(-1, U, 3)
+                idx = idx[torch.from_numpy(rng.permutation(len(idx)))].reshape(-1, 3)
+            else:
+                idx = bank.train_times(rng)
+                idx = idx[torch.from_numpy(rng.permutation(len(idx)))]
             t0, tot, nb = time.time(), 0.0, 0
-            for i in range(0, len(idx) - BATCH + 1, BATCH):
-                x, tg, m = Q.batch(bank, idx[i:i + BATCH], aug=aug, rng=rng, absolute=absolute,
-                                   aug_off=aug_off)
+            for i in range(0, len(idx) - bs + 1, bs):
+                x, tg, m = Q.batch(bank, idx[i:i + bs], aug=aug, rng=rng, absolute=absolute,
+                                   aug_off=aug_off, tie=U or 1)
                 out = net(x)
                 loss = loss_fn(out, tg, m)
                 opt.zero_grad()
@@ -330,10 +377,10 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
     return net, best, hist, info
 
 
-def load_all(quick, absolute, train_splits=None):
+def load_all(quick, absolute, train_splits=None, runs=None):
     """Splits and banks: training (train [+ train_gen], or `train_splits` for the training
     data ablation), selection and dev-test splits."""
-    mr = 1 if quick else None
+    mr = 1 if quick else runs
     train_names = runspec.train_splits(train_splits)
     select = D.available(D.SELECT_SPLITS)
     evals = select + D.available(D.DEV_TEST_SPLITS)
@@ -372,7 +419,7 @@ def main(argv=None):
     if todo:
         log(f"device {DEVICE}" + (f" ({torch.cuda.get_device_name(DEVICE)})"
                                   if DEVICE.type == "cuda" else f", {THREADS} threads"))
-        S = load_all(a.quick, a.absolute, a.train_splits)
+        S = load_all(a.quick, a.absolute, a.train_splits, a.runs)
         hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
                      patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
                      plateau_patience=PLATEAU_PATIENCE, min_lr=MIN_LR, warmup="1 epoch",
@@ -380,8 +427,10 @@ def main(argv=None):
                      window=D.WINDOW, lead=Q.LEAD, stretch=Q.STRETCH,
                      noise_db=Q.NOISE_DB, offset_db=Q.OFFSET_DB, drop_p=Q.DROP_P, topk=Q.TOPK)
         config = dict(model=a.model, tag=tag, absolute=a.absolute, aug=not a.no_aug,
-                      aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, threads=THREADS,
+                      aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, runs=a.runs,
+                      threads=THREADS,
                       f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0),
+                      n_ue=S["train_bank"].U if a.model in MULTI_UE else None,
                       train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
                       select_rule=runspec.SELECT_RULE_TEXT[a.select_rule],
                       select_rule_id=a.select_rule,

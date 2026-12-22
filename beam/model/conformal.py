@@ -102,7 +102,7 @@ def main(argv=None):
     f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if meta["absolute"] else 0)
     per = []
     for seed in a.seeds:
-        net = S2.Net(meta["model"], f_in)
+        net = S2.Net(meta["model"], f_in, meta.get("n_ue"))
         net.load_state_dict(torch.load(os.path.join(a.out, "models",
                                                     f"stage2_{a.tag}_seed{seed}.pt"),
                                        map_location="cpu"))

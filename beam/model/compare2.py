@@ -78,7 +78,7 @@ def predictions(tag, seeds, S, cfg):
             out[s] = {n: (z[f"{n}_p"], z[f"{n}_rk"]) for n in S["eval"]}
             continue
         f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if cfg["absolute"] else 0)
-        net = S2.Net(cfg["model"], f_in)
+        net = S2.Net(cfg["model"], f_in, cfg.get("n_ue"))
         net.load_state_dict(torch.load(os.path.join(OUT, "models", f"stage2_{tag}_seed{s}.pt"),
                                        map_location="cpu"))
         net.to(S2.DEVICE)
@@ -147,14 +147,15 @@ def latency(cfg, S):
     import seq as Q
     import stage2 as S2
     f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if cfg["absolute"] else 0)
-    net = S2.Net(cfg["model"], f_in).cpu().eval()
+    net = S2.Net(cfg["model"], f_in, cfg.get("n_ue")).cpu().eval()
     bank = S["val"][1]
     if bank.device.type != "cpu":
         bank.to("cpu")
     res = {}
     for th in sorted({1, THREADS}):
         torch.set_num_threads(th)
-        for B in (1, 8, 64):
+        U = cfg.get("n_ue")
+        for B in ((1, 8, 64) if not U else (U, 8 * U)):     # multi-UE: whole groups
             idx = bank.index[torch.arange(1000, 1000 + B)]
             tf, tm = [], []
             with torch.no_grad():

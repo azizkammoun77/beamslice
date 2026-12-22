@@ -803,3 +803,45 @@ TCN: tcn_gen, 3 seeds. Re-inference at 20 ms reproduces the cached predictions e
 - **What a predictor would need to beat reactive:** a "best beam now" head (h = 0) trained
   with a random sweep period (20–160 ms) as augmentation, so that it uses the 10 ms
   serving-SNR trace between sweeps. That is a GPU run (Kaggle); the metric is ready for it.
+
+### 7.13 Multi-UE model (network-side): per-UE TCN + cross-UE attention
+
+`stage2.py --model tcnx`. Each UE's window goes through the TCN encoder (same as `tcn`).
+Then one attention block mixes the embeddings of the U = 8 UEs of the same run at the same
+time step (LayerNorm → 4-head attention → MLP, residual). There are no positions and no UE
+ids, so the block is permutation-equivariant over the UEs. Inputs are the relative
+measurements up to t only.
+- **Batching:** groups of the 8 UEs (one run, one t). The time stretch and the sweep phase
+  are shared within a group (one clock, one gNB sweep); offset, noise and dropped sweeps
+  stay per UE. For single-UE models the augmented batches are bit-identical to before
+  (checked).
+- **Selection** runs on whole groups at every 5th time step.
+
+**Leakage tests** (`beam/tests/test_model_multiue.py`, 4/4 pass):
+1. Replacing every series of every UE after t by noise leaves the outputs at t
+   bit-identical, with and without augmentation. Starting the noise at t itself does change
+   them, so the test does detect a boundary error.
+2. Groups are independent: data between two groups' times changes only the later group.
+3. The attention is live (UE 1's past changes UE 0's output) and permutation-equivariant.
+4. `predict()` groups and restores the row order.
+
+**Is there a cross-UE signal?** A simple count on the selection splits: given that another
+UE of the same run is observably in a drop at t, how much more likely is a drop onset at
+this UE within (t, t+h]? Lift 0.77–0.89 on val and val_shift, 1.12–1.19 on val_gen
+(h = 100–300 ms). The crude statistic ignores geometry, so the model may find more, but the
+prior is weak.
+
+**Learning check on reduced data** (`--runs 3`: the first 3 runs of every split, so 6
+training runs instead of 50; 1 seed; CPU; early stopping as usual):
+
+| model | best epoch / run | val | val_gen | val_shift | selection (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| tcnx | 6 / 15 | 0.099 | 0.023 | 0.030 | 0.0408 | 0.027 |
+| tcn | 14 / 23 | 0.195 | 0.010 | 0.060 | 0.0482 | 0.026 |
+
+(onset normalized AP, mean over horizons; val_gen and val_shift on their first 3 runs.)
+tcnx learns: train loss falls from 2.0 to 0.54 and val rises to 0.13 during training. On
+this little data it is not separable from the TCN with one seed. A full CPU run would take
+about 10 h per seed (≈ 15–20 min per epoch at 4 threads), over the 3 h local limit, so the
+comparison is a Kaggle run: `SPECS = ['tcnx']`, 3 seeds, against `tcn_gen_geo` (Kaggle
+version 4, same rule and data).

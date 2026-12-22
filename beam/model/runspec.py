@@ -81,7 +81,8 @@ def parse(argv=None):
     """Arguments, augmentation parts switched off, and the run tag (also used by
     train_queue.py to find a job's result files, without importing torch)."""
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, choices=["gru", "tcn", "cnngru", "transformer"])
+    ap.add_argument("--model", required=True, choices=["gru", "tcn", "cnngru", "transformer", "tcnx"],
+                    help="tcnx: TCN per UE + attention across the UEs of a run at the same t")
     ap.add_argument("--absolute", action="store_true", help="ablation: add absolute SNR inputs")
     ap.add_argument("--no-aug", action="store_true", help="ablation: no augmentation")
     ap.add_argument("--pretrain", type=int, default=0, help="next-sweep pretraining epochs")
@@ -95,6 +96,9 @@ def parse(argv=None):
     ap.add_argument("--no-eval", action="store_true",
                     help="diagnostic: selection scores per epoch only, no stride-1 evaluation")
     ap.add_argument("--quick", action="store_true", help="1 run per split, 1 seed, 2 epochs")
+    ap.add_argument("--runs", type=int, default=None,
+                    help="reduced data: the first N runs of every split, normal early stopping "
+                         "(a learning check on CPU; tag suffix _r<N>)")
     ap.add_argument("--tag", default=None)
     ap.add_argument("--train-splits", nargs="+", default=None, choices=TRAIN_SPLITS,
                     help="ablation: train on these splits only (default: all available "
@@ -121,6 +125,7 @@ def parse(argv=None):
                     f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
                     f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
                     f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
+                    f"{f'_r{a.runs}' if a.runs and not a.quick else ''}"
                     f"{train_suffix(a.train_splits)}"
                     f"{'_geo' if a.select_rule == 'geometric' else ''}")
     return a, aug_off, tag
