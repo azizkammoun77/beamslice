@@ -29,7 +29,7 @@ import os
 import sys
 import time
 
-THREADS = int(os.environ.get("BEAMSLICE_THREADS", 6))   # CPU threads (local rule: <= 6)
+THREADS = int(os.environ.get("BEAMSLICE_THREADS", 4))   # CPU threads (local rule: <= 4)
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, str(THREADS))
 
@@ -209,9 +209,10 @@ def norm_ap(y, p):
     return (M.average_precision_score(y, p) - prev) / (1 - prev)
 
 
-def selection_score(net, S, absolute, stride=SELECT_STRIDE):
-    """Mean over selection splits and horizons of the onset normalized AP (fixed rule,
-    docs/phase1-model.md §5), on every `stride`-th sample."""
+def selection_score(net, S, absolute, stride=SELECT_STRIDE, rule=runspec.SELECT_RULE):
+    """Per selection split, the onset normalized AP (mean over horizons) on every
+    `stride`-th sample, combined by `rule` (runspec.combine: geometric = the corrected
+    rule, docs/phase1-model.md §7.8; mean = the pre-registered rule, §5)."""
     per = {}
     for n in S["select"]:
         sp, bank = S[n]
@@ -220,7 +221,7 @@ def selection_score(net, S, absolute, stride=SELECT_STRIDE):
         dn = sp.drop_now()[rows.numpy()] == 0
         per[n] = float(np.mean([norm_ap(sp.targets(h)["drop"][rows.numpy()][dn], p[dn, j])
                                 for j, h in enumerate(D.HORIZONS_MS)]))
-    return float(np.mean(list(per.values()))), per
+    return float(runspec.combine(per, rule)), per
 
 
 def evaluate_all(net, S, absolute):
@@ -248,7 +249,7 @@ def evaluate_all(net, S, absolute):
 # training
 # --------------------------------------------------------------------------- #
 def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off=(),
-              on_epoch=None, deadline=None):
+              on_epoch=None, deadline=None, select_rule=runspec.SELECT_RULE):
     """Early stopping on the selection score (patience PATIENCE, at most max_epochs), the
     best checkpoint restored. LR: linear warm-up over the first epoch (per step), then
     ReduceLROnPlateau on the selection score (task phase) or cosine decay (pretraining,
@@ -296,7 +297,7 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
             rec = dict(phase=tag, epoch=ep, loss=tot / max(nb, 1), sec=time.time() - t0,
                        lr=opt.param_groups[0]["lr"])
             if select:
-                sc, per = selection_score(net, S, absolute)
+                sc, per = selection_score(net, S, absolute, rule=select_rule)
                 rec.update(score=sc, per_split=per)
                 if sc > best:
                     best, bad = sc, 0
@@ -382,7 +383,8 @@ def main(argv=None):
                       aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, threads=THREADS,
                       f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0),
                       train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
-                      select_rule="mean onset normalized AP over selection splits and horizons",
+                      select_rule=runspec.SELECT_RULE_TEXT[a.select_rule],
+                      select_rule_id=a.select_rule,
                       hyper=hyper)
         tags = dict(stage=2, model=a.model, inputs="absolute" if a.absolute else "relative",
                     train_data=T.train_data(S["train"]), pretrained="yes" if a.pretrain else "no",
@@ -405,7 +407,7 @@ def main(argv=None):
                 T.log_metrics(mf, m, step=rec["epoch"])
             net, best, hist, info = train_one(a.model, S, seed, a.absolute, not a.no_aug,
                                               a.pretrain, a.epochs, aug_off, on_epoch,
-                                              a.deadline)
+                                              a.deadline, a.select_rule)
             n_par = sum(p.numel() for p in net.parameters())
             log(f"seed {seed}: best selection score {best:.4f} at epoch {info['best_epoch']} "
                 f"of {info['epochs_run']}, stopped by {info['stopped']} "

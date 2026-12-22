@@ -6,6 +6,7 @@ sklearn or torch (no mixing with a kernel's preinstalled packages).
 data.py, seq.py, stage1.py and stage2.py re-export these names.
 """
 import argparse
+import math
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +23,33 @@ DEV_TEST_SPLITS = ["test_seen", "test_cars", "test_etoile"]
 FINAL_SPLIT = "test_etoile_final"
 
 AUG_PARTS = ("noise", "offset", "stretch", "drop")
+
+# Selection rule: how the per-split scores (onset normalized AP, mean over horizons) of the
+# selection splits combine into one score, for early stopping and model selection.
+#   geometric: geometric mean, each split floored at GEO_FLOOR -- the corrected rule,
+#              declared 2026-12-22 after the train_gen ablation (docs/phase1-model.md §7.8)
+#   mean:      arithmetic mean -- the pre-registered rule (§5), val-dominated
+SELECT_RULES = ("geometric", "mean")
+SELECT_RULE = "geometric"
+GEO_FLOOR = 1e-3
+SELECT_RULE_TEXT = {
+    "geometric": "geometric mean over selection splits of the onset normalized AP "
+                 f"(mean over horizons), each floored at {GEO_FLOOR:g}",
+    "mean": "mean onset normalized AP over selection splits and horizons"}
+
+
+def combine(per_split, rule=SELECT_RULE):
+    """One selection score from {split: score}. NaN splits (no positives) are skipped."""
+    v = [x for x in per_split.values() if x == x]
+    if not v:
+        return float("nan")
+    if rule == "mean":
+        return sum(v) / len(v)
+    if rule == "geometric":
+        return math.exp(sum(math.log(max(x, GEO_FLOOR)) for x in v) / len(v))
+    raise ValueError(rule)
+
+
 BATCH = 512
 MAX_EPOCHS, PATIENCE = 100, 8          # early stopping on the selection score
 
@@ -71,6 +99,9 @@ def parse(argv=None):
     ap.add_argument("--train-splits", nargs="+", default=None, choices=TRAIN_SPLITS,
                     help="ablation: train on these splits only (default: all available "
                          "of TRAIN_SPLITS); selection and evaluation splits are unchanged")
+    ap.add_argument("--select-rule", default=SELECT_RULE, choices=SELECT_RULES,
+                    help="early stopping / selection rule (default: the corrected geometric "
+                         "mean; 'mean' = the pre-registered rule of the first stage-2 round)")
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--resume", action="store_true",
                     help="skip seeds whose result file (OUT/seeds/) already exists")
@@ -90,7 +121,8 @@ def parse(argv=None):
                     f"{'_w' + '-'.join(f'{w:g}' for w in a.loss_w) if a.loss_w else ''}"
                     f"{f'_pre{a.pretrain}' if a.pretrain else ''}"
                     f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
-                    f"{train_suffix(a.train_splits)}")
+                    f"{train_suffix(a.train_splits)}"
+                    f"{'_geo' if a.select_rule == 'geometric' else ''}")
     return a, aug_off, tag
 
 

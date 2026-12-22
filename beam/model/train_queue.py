@@ -46,6 +46,7 @@ sys.path.insert(0, HERE)
 import runspec  # noqa: E402  (standard library only)
 
 tag_of = runspec.tag_of
+combine = runspec.combine
 
 
 def seed_done(out, spec, seed):
@@ -191,8 +192,9 @@ def status(specs, seeds, out):
 
 
 def summary(specs, out):
-    """Selection score (mean onset normalized AP over the selection splits and horizons,
-    docs/phase1-model.md §5) per spec, mean over the seeds found."""
+    """Per spec, over the seeds found: the corrected selection score (geometric mean over
+    the selection splits, docs/phase1-model.md §7.8), the pre-registered one (arithmetic
+    mean, §5), and the per-split onset normalized AP (mean over horizons)."""
     def nap(R, n):
         v = [R[n][h]["blockage"]["onset"]["norm_ap"]["mean"] for h in R[n]]
         return sum(v) / len(v)
@@ -205,8 +207,9 @@ def summary(specs, out):
         d = json.load(open(p))
         R, meta = d["results"][tag], d["meta"]
         sel = [n for n in meta["select_splits"] if n in R]
+        per = {n: nap(R, n) for n in sel}
         print(f"{tag:24s} seeds {meta['seeds']} (missing {meta['missing_seeds']}) | "
-              f"select {sum(nap(R, n) for n in sel) / len(sel):.3f} | "
+              f"select geo {combine(per, 'geometric'):.4f} mean {combine(per, 'mean'):.4f} | "
               + " ".join(f"{n} {nap(R, n):.3f}" for n in sel)
               + (f" | test_etoile (dev) {nap(R, 'test_etoile'):.3f}" if "test_etoile" in R else "")
               + f" | best epochs {[ps['best_epoch'] for ps in meta['per_seed']]}"

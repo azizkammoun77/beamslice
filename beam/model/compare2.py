@@ -29,7 +29,7 @@ import time
 sys.path.insert(0, os.path.dirname(__file__))
 import runspec  # noqa: E402
 
-THREADS = int(os.environ.get("BEAMSLICE_THREADS", 6))
+THREADS = int(os.environ.get("BEAMSLICE_THREADS", 4))
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_v, str(THREADS))
 
@@ -436,17 +436,18 @@ def report(name):
 # selection rules: pre-registered vs the corrected rule (declared 2026-12-22, after the
 # train_gen ablation showed the pre-registered mean is nearly blind to generalization)
 # --------------------------------------------------------------------------- #
-GEO_FLOOR = 1e-3      # a split at (or below) chance contributes log(0.001)
+GEO_FLOOR = runspec.GEO_FLOOR   # a split at (or below) chance contributes log(0.001)
 
 
 def split_scores(per_split):
-    """{split: [per-seed onset normalized AP, mean over horizons]} -> per-seed rule scores."""
+    """{split: [per-seed onset normalized AP, mean over horizons]} -> per-seed rule scores
+    (runspec.combine, the same code as early stopping in stage2.py)."""
     sel = list(per_split)
     k = len(per_split[sel[0]])
+    seed = [{n: per_split[n][i] for n in sel} for i in range(k)]
     return dict(
-        pre_registered=[float(np.mean([per_split[n][i] for n in sel])) for i in range(k)],
-        geometric=[float(np.exp(np.mean([np.log(max(per_split[n][i], GEO_FLOOR)) for n in sel])))
-                   for i in range(k)],
+        pre_registered=[runspec.combine(d, "mean") for d in seed],
+        geometric=[runspec.combine(d, "geometric") for d in seed],
         worst_split=[float(min(per_split[n][i] for n in sel)) for i in range(k)])
 
 
