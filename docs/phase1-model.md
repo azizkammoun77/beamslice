@@ -337,3 +337,274 @@ PR-AUC 0.25 / 0.40 / 0.47 (100 / 200 / 300 ms) at ≤ 3.0 / 6.5 / 7.5 false alar
 beam top-1 91.9 / 86.9 / 82.9 %. These use all features, including the absolute ones; the
 relative-only LightGBM (0.13 / 0.28 / 0.37) is the fair reference for scene-independent
 inputs. The val_shift references come once that split exists.
+
+## 7. Results stage 2 (train + train_gen, 2026-12-21)
+
+Kaggle version 2 of `beam/kaggle/train_models.ipynb` (T4 x2, torch 2.15.0+cu132, commit
+`1457400`): TCN, GRU and CNN+GRU × seeds 0–2 on train + train_gen (470 000 samples at
+stride 5), recipe of §5 (multi-task heads, train-only augmentation, early stopping on the
+selection score: ≤ 100 epochs, patience 8), no pretraining, relative inputs only; plus the
+LightGBM reference retrained on the same splits (3 seeds). Results:
+`experiments/results/phase1_4/stage2_<tag>_gen.json`, `stage2_compare_gen.json`
+(`beam/model/compare2.py`), MLflow experiment `beamslice-phase1.4`. A CPU re-inference of
+the 9 checkpoints reproduces the GPU result files (max |Δ normalized AP| = 6·10⁻⁶), and the
+local LightGBM seed-0 refit reproduces the Kaggle seed 0 (val / val_gen / val_shift 0.292 /
+0.087 / 0.073). test_etoile_final was not loaded.
+
+### 7.1 Decision: TCN
+
+By the pre-registered rule (§5: mean onset normalized AP over val, val_gen, val_shift and
+the three horizons, stride 1), the stage-2 winner is the **TCN** (130 k parameters). Its
+lead is larger than the seed spread over both other models. It does **not** clear the
+LightGBM bar with all features (0.1415 ± 0.0070 vs 0.1492: Δ −0.008, about one TCN seed std,
+so a tie on the rule); it clears the relative-only LightGBM, the fair reference for
+scene-independent inputs, by 0.05. TCN leads on val (0.325 vs 0.292); LightGBM-all leads on
+val_gen (0.087 vs 0.072) and clearly on val_shift (0.068 vs 0.027) and test_etoile (dev).
+TCN beats LightGBM on val, so the plan's condition for trying the small Transformer is met.
+
+| model | params | selection score | val | val_gen | val_shift | test_etoile (dev) | best epoch | epochs run |
+|---|---|---|---|---|---|---|---|---|
+| TCN | 130 k | **0.1415 ± 0.0070** | 0.325 | 0.072 | 0.027 | 0.043 | [30, 25, 18] | [39, 34, 27] |
+| GRU | 80 k | **0.1239 ± 0.0072** | 0.273 | 0.067 | 0.032 | 0.038 | [24, 31, 54] | [33, 40, 63] |
+| CNN+GRU | 114 k | **0.1128 ± 0.0023** | 0.257 | 0.052 | 0.029 | 0.021 | [12, 15, 10] | [21, 24, 19] |
+| LGB all (ref.) | – | 0.1492 | 0.292 | 0.087 | 0.068 | 0.094 | – | – |
+| LGB rel. (ref.) | – | 0.0913 | 0.185 | 0.059 | 0.030 | 0.046 | – | – |
+
+| pair | Δ selection | std₁ + std₂ | beyond spread |
+|---|---|---|---|
+| TCN − GRU | +0.0175 | 0.0142 | yes |
+| TCN − CNN+GRU | +0.0286 | 0.0094 | yes |
+| GRU − CNN+GRU | +0.0111 | 0.0095 | yes |
+
+### 7.2 Blockage, per split and horizon
+
+Onset PR-AUC (prevalence in the third column) and normalized AP = (AP − prevalence) /
+(1 − prevalence), the lift over a random score (0 = chance). Mean ± std over 3 seeds;
+LightGBM = the 3-seed reference on the same training splits.
+
+| split | h ms | prevalence | TCN | GRU | CNN+GRU | LGB all | LGB rel. |
+|---|---|---|---|---|---|---|---|
+| val | 100 | 0.0094 | 0.231 ± 0.022 | 0.182 ± 0.014 | 0.168 ± 0.003 | 0.151 ± 0.009 | 0.080 ± 0.006 |
+| val | 200 | 0.0172 | 0.380 ± 0.039 | 0.316 ± 0.012 | 0.299 ± 0.008 | 0.342 ± 0.007 | 0.221 ± 0.008 |
+| val | 300 | 0.0245 | 0.397 ± 0.036 | 0.357 ± 0.024 | 0.341 ± 0.010 | 0.417 ± 0.003 | 0.293 ± 0.002 |
+| val_gen | 100 | 0.0125 | 0.066 ± 0.008 | 0.067 ± 0.002 | 0.053 ± 0.002 | 0.076 ± 0.001 | 0.055 ± 0.000 |
+| val_gen | 200 | 0.0224 | 0.101 ± 0.014 | 0.093 ± 0.002 | 0.077 ± 0.005 | 0.115 ± 0.001 | 0.085 ± 0.000 |
+| val_gen | 300 | 0.0308 | 0.111 ± 0.014 | 0.102 ± 0.003 | 0.090 ± 0.005 | 0.129 ± 0.001 | 0.098 ± 0.001 |
+| val_shift | 100 | 0.0036 | 0.025 ± 0.007 | 0.026 ± 0.007 | 0.026 ± 0.008 | 0.042 ± 0.002 | 0.022 ± 0.000 |
+| val_shift | 200 | 0.0060 | 0.035 ± 0.008 | 0.041 ± 0.013 | 0.036 ± 0.012 | 0.088 ± 0.004 | 0.036 ± 0.001 |
+| val_shift | 300 | 0.0082 | 0.038 ± 0.006 | 0.046 ± 0.011 | 0.042 ± 0.016 | 0.090 ± 0.008 | 0.050 ± 0.003 |
+| test_seen | 100 | 0.0081 | 0.199 ± 0.011 | 0.163 ± 0.018 | 0.160 ± 0.004 | 0.145 ± 0.003 | 0.078 ± 0.004 |
+| test_seen | 200 | 0.0144 | 0.387 ± 0.024 | 0.304 ± 0.040 | 0.286 ± 0.009 | 0.283 ± 0.003 | 0.164 ± 0.004 |
+| test_seen | 300 | 0.0201 | 0.437 ± 0.019 | 0.369 ± 0.039 | 0.334 ± 0.007 | 0.362 ± 0.002 | 0.205 ± 0.002 |
+| test_cars | 100 | 0.0058 | 0.213 ± 0.012 | 0.161 ± 0.020 | 0.121 ± 0.016 | 0.204 ± 0.005 | 0.096 ± 0.010 |
+| test_cars | 200 | 0.0109 | 0.341 ± 0.014 | 0.268 ± 0.015 | 0.225 ± 0.039 | 0.361 ± 0.005 | 0.214 ± 0.013 |
+| test_cars | 300 | 0.0156 | 0.386 ± 0.007 | 0.335 ± 0.009 | 0.284 ± 0.047 | 0.403 ± 0.009 | 0.273 ± 0.003 |
+| test_etoile (dev) | 100 | 0.0236 | 0.046 ± 0.006 | 0.046 ± 0.006 | 0.036 ± 0.001 | 0.071 ± 0.001 | 0.048 ± 0.000 |
+| test_etoile (dev) | 200 | 0.0453 | 0.087 ± 0.012 | 0.081 ± 0.010 | 0.065 ± 0.002 | 0.143 ± 0.002 | 0.089 ± 0.002 |
+| test_etoile (dev) | 300 | 0.0661 | 0.122 ± 0.014 | 0.116 ± 0.016 | 0.094 ± 0.007 | 0.188 ± 0.005 | 0.128 ± 0.003 |
+
+| split | h ms | prevalence | TCN | GRU | CNN+GRU | LGB all | LGB rel. |
+|---|---|---|---|---|---|---|---|
+| val | 100 | 0.0094 | 0.224 ± 0.022 | 0.174 ± 0.014 | 0.160 ± 0.003 | 0.143 ± 0.009 | 0.072 ± 0.006 |
+| val | 200 | 0.0172 | 0.369 ± 0.040 | 0.304 ± 0.012 | 0.287 ± 0.008 | 0.331 ± 0.007 | 0.208 ± 0.008 |
+| val | 300 | 0.0245 | 0.382 ± 0.037 | 0.341 ± 0.024 | 0.324 ± 0.011 | 0.403 ± 0.003 | 0.275 ± 0.002 |
+| val_gen | 100 | 0.0125 | 0.055 ± 0.008 | 0.055 ± 0.002 | 0.041 ± 0.002 | 0.065 ± 0.001 | 0.043 ± 0.000 |
+| val_gen | 200 | 0.0224 | 0.080 ± 0.014 | 0.072 ± 0.002 | 0.056 ± 0.005 | 0.095 ± 0.001 | 0.065 ± 0.000 |
+| val_gen | 300 | 0.0308 | 0.082 ± 0.015 | 0.073 ± 0.003 | 0.061 ± 0.006 | 0.102 ± 0.001 | 0.069 ± 0.001 |
+| val_shift | 100 | 0.0036 | 0.021 ± 0.007 | 0.023 ± 0.007 | 0.023 ± 0.008 | 0.039 ± 0.002 | 0.018 ± 0.000 |
+| val_shift | 200 | 0.0060 | 0.030 ± 0.008 | 0.036 ± 0.013 | 0.030 ± 0.012 | 0.083 ± 0.004 | 0.030 ± 0.001 |
+| val_shift | 300 | 0.0082 | 0.030 ± 0.006 | 0.038 ± 0.011 | 0.034 ± 0.016 | 0.083 ± 0.008 | 0.042 ± 0.003 |
+| test_seen | 100 | 0.0081 | 0.192 ± 0.012 | 0.156 ± 0.018 | 0.153 ± 0.004 | 0.139 ± 0.003 | 0.070 ± 0.004 |
+| test_seen | 200 | 0.0144 | 0.378 ± 0.024 | 0.294 ± 0.041 | 0.276 ± 0.009 | 0.272 ± 0.003 | 0.152 ± 0.004 |
+| test_seen | 300 | 0.0201 | 0.425 ± 0.019 | 0.356 ± 0.040 | 0.321 ± 0.007 | 0.348 ± 0.002 | 0.189 ± 0.002 |
+| test_cars | 100 | 0.0058 | 0.209 ± 0.012 | 0.156 ± 0.020 | 0.116 ± 0.016 | 0.199 ± 0.005 | 0.091 ± 0.010 |
+| test_cars | 200 | 0.0109 | 0.334 ± 0.014 | 0.260 ± 0.016 | 0.216 ± 0.039 | 0.354 ± 0.005 | 0.205 ± 0.013 |
+| test_cars | 300 | 0.0156 | 0.376 ± 0.008 | 0.324 ± 0.009 | 0.272 ± 0.048 | 0.393 ± 0.009 | 0.261 ± 0.003 |
+| test_etoile (dev) | 100 | 0.0236 | 0.023 ± 0.006 | 0.023 ± 0.006 | 0.013 ± 0.001 | 0.049 ± 0.001 | 0.025 ± 0.000 |
+| test_etoile (dev) | 200 | 0.0453 | 0.044 ± 0.013 | 0.037 ± 0.011 | 0.021 ± 0.002 | 0.103 ± 0.002 | 0.045 ± 0.002 |
+| test_etoile (dev) | 300 | 0.0661 | 0.060 ± 0.015 | 0.053 ± 0.017 | 0.030 ± 0.007 | 0.131 ± 0.006 | 0.066 ± 0.003 |
+
+### 7.3 Event recall at a false-alarm budget
+
+Descriptive curves (threshold swept on each split), then the deployable variant for the
+TCN: thresholds fixed on val for 1 and 5 false alarms/UE-min, applied unchanged.
+
+| split | h ms | TCN @1 | GRU @1 | CNN+GRU @1 | LGB all @1 | LGB rel. @1 | TCN @5 | GRU @5 | CNN+GRU @5 | LGB all @5 | LGB rel. @5 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| val | 100 | 14 ± 0 | 19 ± 8 | 12 ± 3 | 10 | 10 | 33 ± 4 | 31 ± 2 | 31 ± 3 | 26 | 24 |
+| val | 200 | 17 ± 2 | 9 ± 2 | 10 ± 5 | 12 | 12 | 31 ± 2 | 30 ± 1 | 27 ± 3 | 27 | 23 |
+| val | 300 | 6 ± 1 | 6 ± 2 | 5 ± 2 | 6 | 5 | 17 ± 1 | 20 ± 1 | 15 ± 4 | 19 | 14 |
+| val_gen | 100 | 15 ± 2 | 15 ± 1 | 12 ± 1 | 13 | 13 | 17 ± 0 | 25 ± 1 | 15 ± 1 | 13 | 13 |
+| val_gen | 200 | 10 ± 1 | 9 ± 1 | 6 ± 1 | 12 | 14 | 16 ± 1 | 16 ± 0 | 14 ± 2 | 14 | 14 |
+| val_gen | 300 | 4 ± 1 | 3 ± 1 | 3 ± 1 | 4 | 5 | 11 ± 1 | 11 ± 1 | 8 ± 1 | 12 | 11 |
+| val_shift | 100 | 10 ± 1 | 9 ± 2 | 8 ± 1 | 8 | 8 | 13 ± 0 | 23 ± 2 | 13 ± 0 | 14 | 16 |
+| val_shift | 200 | 8 ± 1 | 9 ± 1 | 6 ± 0 | 10 | 11 | 13 ± 1 | 15 ± 3 | 12 ± 2 | 13 | 16 |
+| val_shift | 300 | 6 ± 0 | 6 ± 1 | 6 ± 1 | 4 | 7 | 12 ± 2 | 14 ± 2 | 11 ± 0 | 15 | 14 |
+| test_seen | 100 | 23 ± 5 | 28 ± 3 | 22 ± 2 | 25 | 25 | 56 ± 1 | 51 ± 2 | 50 ± 2 | 44 | 25 |
+| test_seen | 200 | 23 ± 6 | 21 ± 3 | 22 ± 3 | 26 | 23 | 46 ± 1 | 46 ± 3 | 34 ± 8 | 45 | 23 |
+| test_seen | 300 | 10 ± 1 | 16 ± 1 | 10 ± 2 | 10 | 11 | 33 ± 6 | 32 ± 4 | 24 ± 5 | 28 | 27 |
+| test_cars | 100 | 18 ± 1 | 15 ± 3 | 15 ± 3 | 13 | 14 | 38 ± 2 | 34 ± 0 | 33 ± 1 | 31 | 24 |
+| test_cars | 200 | 24 ± 3 | 18 ± 2 | 13 ± 3 | 20 | 15 | 42 ± 1 | 36 ± 2 | 36 ± 1 | 38 | 31 |
+| test_cars | 300 | 9 ± 4 | 7 ± 2 | 7 ± 1 | 7 | 9 | 30 ± 7 | 34 ± 1 | 25 ± 6 | 33 | 18 |
+| test_etoile (dev) | 100 | 19 ± 1 | 18 ± 2 | 18 ± 2 | 21 | 22 | 19 ± 1 | 20 ± 1 | 20 ± 1 | 21 | 22 |
+| test_etoile (dev) | 200 | 10 ± 3 | 8 ± 4 | 7 ± 2 | 20 | 18 | 20 ± 0 | 20 ± 2 | 18 ± 2 | 23 | 22 |
+| test_etoile (dev) | 300 | 6 ± 2 | 3 ± 1 | 3 ± 1 | 6 | 9 | 10 ± 1 | 13 ± 2 | 8 ± 1 | 17 | 16 |
+
+| split | h ms | recall @ val-1 | FA/min | recall @ val-5 | FA/min |
+|---|---|---|---|---|---|
+| val | 100 | 14 ± 0 | 0.1 ± 0.1 | 33 ± 4 | 1.4 ± 0.3 |
+| val | 200 | 17 ± 2 | 0.8 ± 0.1 | 31 ± 2 | 2.8 ± 0.3 |
+| val | 300 | 6 ± 1 | 0.7 ± 0.2 | 17 ± 1 | 3.2 ± 0.4 |
+| val_gen | 100 | 13 ± 1 | 0.4 ± 0.2 | 24 ± 2 | 3.2 ± 0.7 |
+| val_gen | 200 | 13 ± 0 | 2.1 ± 0.3 | 20 ± 2 | 5.7 ± 0.4 |
+| val_gen | 300 | 7 ± 1 | 2.1 ± 0.2 | 15 ± 1 | 6.6 ± 0.2 |
+| val_shift | 100 | 8 ± 1 | 0.4 ± 0.1 | 13 ± 1 | 2.0 ± 0.3 |
+| val_shift | 200 | 11 ± 1 | 1.4 ± 0.3 | 13 ± 1 | 3.6 ± 0.6 |
+| val_shift | 300 | 6 ± 0 | 0.9 ± 0.1 | 11 ± 1 | 3.1 ± 0.6 |
+| test_seen | 100 | 20 ± 1 | 0.4 ± 0.1 | 44 ± 3 | 1.0 ± 0.2 |
+| test_seen | 200 | 26 ± 3 | 0.8 ± 0.0 | 41 ± 1 | 2.1 ± 0.3 |
+| test_seen | 300 | 9 ± 3 | 0.6 ± 0.1 | 25 ± 3 | 2.3 ± 0.3 |
+| test_cars | 100 | 16 ± 1 | 0.1 ± 0.1 | 34 ± 0 | 1.1 ± 0.2 |
+| test_cars | 200 | 21 ± 2 | 0.7 ± 0.0 | 36 ± 2 | 1.9 ± 0.1 |
+| test_cars | 300 | 8 ± 3 | 0.5 ± 0.1 | 17 ± 1 | 2.1 ± 0.4 |
+| test_etoile (dev) | 100 | 13 ± 2 | 0.2 ± 0.1 | 22 ± 1 | 0.9 ± 0.6 |
+| test_etoile (dev) | 200 | 13 ± 1 | 1.2 ± 0.2 | 20 ± 0 | 3.0 ± 0.4 |
+| test_etoile (dev) | 300 | 6 ± 2 | 1.0 ± 0.2 | 13 ± 1 | 5.6 ± 0.9 |
+
+At a fixed val threshold the false-alarm rate roughly doubles on the generated scenes
+(val_gen 2.1 instead of 0.8 FA/min at 200 ms) and warns only 7–13 % of their drops at the
+1 FA/min point. The models differ by less than the seed spread on many event rows: the
+ranking by the selection score does not carry over to the strict low-false-alarm end.
+
+### 7.4 Beam re-ranking and SNR
+
+| split | h ms | TCN top-1 / top-3 | GRU top-1 / top-3 | CNN+GRU top-1 / top-3 | TCN MAE serv. / best | GRU MAE serv. / best | CNN+GRU MAE serv. / best |
+|---|---|---|---|---|---|---|---|
+| val | 100 | 89.2 / 98.1 | 89.3 / 98.0 | 89.5 / 98.2 | 1.76 / 1.70 | 1.82 / 1.73 | 1.75 / 1.70 |
+| val | 200 | 84.9 / 97.1 | 84.7 / 96.8 | 85.2 / 97.1 | 2.67 / 2.64 | 2.73 / 2.67 | 2.70 / 2.67 |
+| val | 300 | 81.2 / 96.2 | 80.9 / 95.9 | 81.7 / 96.2 | 3.50 / 3.46 | 3.57 / 3.52 | 3.57 / 3.55 |
+| val_gen | 100 | 82.6 / 95.6 | 83.8 / 95.7 | 82.5 / 95.8 | 2.70 / 2.66 | 2.96 / 2.84 | 2.73 / 2.68 |
+| val_gen | 200 | 75.9 / 92.8 | 76.8 / 92.9 | 75.8 / 93.1 | 3.94 / 3.91 | 4.03 / 3.93 | 3.90 / 3.87 |
+| val_gen | 300 | 70.8 / 90.5 | 71.5 / 90.5 | 70.8 / 90.9 | 4.89 / 4.84 | 4.90 / 4.81 | 4.86 / 4.82 |
+| val_shift | 100 | 81.0 / 95.7 | 84.2 / 96.0 | 79.9 / 95.8 | 1.17 / 1.10 | 1.16 / 1.05 | 1.16 / 1.10 |
+| val_shift | 200 | 75.8 / 93.5 | 77.8 / 93.5 | 74.7 / 93.7 | 1.59 / 1.53 | 1.57 / 1.46 | 1.59 / 1.53 |
+| val_shift | 300 | 71.4 / 91.8 | 72.8 / 91.4 | 70.3 / 92.1 | 1.96 / 1.89 | 1.94 / 1.83 | 1.96 / 1.90 |
+| test_seen | 100 | 89.8 / 98.4 | 90.1 / 98.2 | 90.1 / 98.4 | 1.92 / 1.87 | 1.99 / 1.92 | 1.92 / 1.88 |
+| test_seen | 200 | 85.8 / 97.4 | 85.6 / 97.0 | 85.9 / 97.3 | 2.88 / 2.85 | 2.90 / 2.86 | 2.88 / 2.86 |
+| test_seen | 300 | 82.5 / 96.5 | 82.0 / 96.1 | 82.6 / 96.5 | 3.69 / 3.65 | 3.70 / 3.65 | 3.69 / 3.68 |
+| test_cars | 100 | 92.0 / 98.7 | 92.0 / 98.4 | 92.0 / 98.7 | 1.54 / 1.49 | 1.64 / 1.54 | 1.55 / 1.50 |
+| test_cars | 200 | 88.7 / 98.0 | 88.2 / 97.5 | 88.5 / 98.0 | 2.24 / 2.23 | 2.31 / 2.25 | 2.27 / 2.24 |
+| test_cars | 300 | 86.0 / 97.3 | 85.0 / 96.7 | 85.7 / 97.4 | 2.84 / 2.83 | 2.92 / 2.86 | 2.89 / 2.88 |
+| test_etoile (dev) | 100 | 80.6 / 88.3 | 82.6 / 89.5 | 82.2 / 89.8 | 2.89 / 2.88 | 3.68 / 3.66 | 2.99 / 2.95 |
+| test_etoile (dev) | 200 | 75.7 / 84.9 | 76.9 / 86.0 | 76.9 / 86.7 | 4.05 / 4.05 | 4.76 / 4.73 | 4.11 / 4.11 |
+| test_etoile (dev) | 300 | 72.2 / 82.3 | 72.5 / 83.2 | 72.8 / 83.7 | 5.03 / 5.02 | 5.68 / 5.64 | 5.08 / 5.09 |
+
+Beam and SNR heads are close across architectures: top-1 within 2 points except on
+val_shift, where GRU leads by 2–4 points; SNR MAE within 0.1 dB except GRU on test_etoile
+(+0.7 dB). The drop head is what separates the models.
+
+### 7.5 Cost (CPU)
+
+Median latency per call of the full step: realistic measurement + per-step features over
+the 1 s window + model (`compare2.latency`, WSL on this PC, batch = UEs served together).
+
+| model | params | 1 thr, 1 UEs | 1 thr, 8 UEs | 1 thr, 64 UEs | 4 thr, 1 UEs | 4 thr, 8 UEs | 4 thr, 64 UEs | per UE @ 64 UEs, 1 thr |
+|---|---|---|---|---|---|---|---|---|
+| TCN | 130 k | 1.6 (2.5) | 5.9 (8.0) | 36.9 (44.9) | 1.8 (3.7) | 3.6 (5.3) | 14.5 (19.8) | 0.58 |
+| GRU | 80 k | 2.0 (3.1) | 4.5 (5.8) | 23.1 (28.4) | 2.6 (4.3) | 4.0 (6.0) | 14.4 (16.5) | 0.36 |
+| CNN+GRU | 114 k | 1.9 (3.1) | 6.2 (7.7) | 38.7 (44.0) | 1.9 (3.4) | 4.5 (6.2) | 19.0 (21.2) | 0.60 |
+
+The TCN needs 1.6 ms for one UE and 0.6 ms per UE in a batch of 64 (37 ms single-thread,
+15 ms with 4 threads). That fits a near-RT loop of 20 ms–1 s for 64 UEs, and a 10 ms loop
+up to ~8 UEs single-threaded or roughly 30–40 with 4 threads. The feature step rebuilds the whole
+window each call; an incremental implementation in the xApp would cost less.
+
+### 7.6 Generalization: test_etoile (dev) — reported, not used to choose
+
+Chance level is normalized AP 0 and onset ROC-AUC 0.5. On test_etoile (seen during
+development) TCN reaches normalized AP 0.023 / 0.044 / 0.060 and ROC-AUC 0.666 / 0.664 /
+0.662 (100 / 200 / 300 ms): above chance, but far below the canyon splits (val ROC-AUC
+0.92 / 0.91 / 0.90). val_shift (munich) is similar (ROC-AUC 0.79 / 0.78 / 0.75, normalized
+AP 0.02–0.03). LightGBM with absolute features transfers better to both (test_etoile
+ROC-AUC 0.69–0.70, normalized AP 0.05–0.13; val_shift ROC-AUC 0.82–0.85, normalized AP
+0.04–0.08), the opposite of the stage-1 finding
+on canyon-only training (§6.3).
+
+### 7.7 Ablation: does train_gen help?
+
+Same TCN recipe and schedule, trained on train (canyon) only; selection and evaluation
+splits unchanged. Seed 0 ran locally (CPU, stopped by patience at epoch 21, best 12);
+seeds 1–2 run on Kaggle (`SPECS = ['tcn --train-splits train']`, tag `tcn_canyon`) and are
+added here when they arrive.
+
+| split | metric | canyon only (seed 0) | train + train_gen (3 seeds) |
+|---|---|---|---|
+| val | norm. AP 100 / 200 / 300 | 0.289 / 0.423 / 0.453 | 0.224 / 0.369 / 0.382 |
+| val | ROC-AUC 100 / 200 / 300 | 0.928 / 0.921 / 0.915 | 0.918 / 0.913 / 0.898 |
+| val_gen | norm. AP | 0.002 / 0.001 / −0.001 | 0.055 / 0.080 / 0.082 |
+| val_gen | ROC-AUC | 0.582 / 0.543 / 0.509 | 0.817 / 0.787 / 0.766 |
+| val_shift | norm. AP | 0.008 / 0.015 / 0.018 | 0.021 / 0.030 / 0.030 |
+| val_shift | ROC-AUC | 0.536 / 0.541 / 0.527 | 0.787 / 0.775 / 0.754 |
+| test_etoile (dev) | ROC-AUC | 0.477 / 0.479 / 0.482 | 0.666 / 0.664 / 0.662 |
+| val_gen / val_shift | beam top-1 @ 100 ms | 45.5 / 60.6 % | 82.6 / 81.0 % |
+| — | selection score | 0.1341 | 0.1415 ± 0.0070 |
+
+train_gen is what makes any transfer possible: trained on the canyon alone, the TCN is at
+chance on every other scene (ROC-AUC ≈ 0.5) and its beam re-ranking collapses, while it fits
+the canyon better (val +0.05–0.07). **The selection score barely sees this** (0.134 vs
+0.142): the equal-weight mean of normalized AP is dominated by val, whose values are 5–10×
+larger than those of the shifted splits. The rule stays as registered for this phase; a
+rule that weights the splits equally in rank or caps val's share should be fixed before the
+next round (see 7.9).
+
+### 7.8 Why CNN+GRU underperforms
+
+![stage-2 learning curves](../beam/figures/phase1_4_stage2_learning_curves.png)
+
+| model | best epoch | train loss at best / last | val_gen at best | val_gen max (epoch) | val_gen last 5 epochs | s/epoch (T4) |
+|---|---|---|---|---|---|---|
+| TCN | [30, 25, 18] | 0.787 / 0.769 | 0.073 | 0.083 ([14, 19, 25]) | 0.071 | 34 |
+| GRU | [24, 31, 54] | 0.810 / 0.798 | 0.067 | 0.079 ([23, 39, 45]) | 0.064 | 17 |
+| CNN+GRU | [12, 15, 10] | 0.805 / 0.770 | 0.053 | 0.061 ([8, 5, 4]) | 0.048 | 42 |
+
+CNN+GRU reaches TCN's final training loss (0.770) in fewer epochs (≈ 21 vs ≈ 33), but its val_gen score peaks
+at epochs 4–8 (0.061) and decays to 0.048, and early stopping keeps epochs 10–15. It fits
+the training scenes fastest and transfers worst: an over-fitting, not an under-fitting,
+problem. A likely cause (a hypothesis, not isolated here) is the inductive bias: convolving the 8×8 beam map makes the
+features depend on *where* on the beam grid the blockage pattern moves, which is set by the
+scene geometry (gNB side, height, street width) rather than by the blockage itself; the
+TCN's per-step MLP over the relative map and the scalar drop state transfers better. Its
+map is seen at 20 ms (the skipped steps' scalars are appended), which may also cost some of
+the fast serving-SNR dynamics. The gap is
+3 seed stds on the selection score and is consistent over all three seeds.
+
+### 7.9 Next steps for the TCN (priority order)
+
+1. **Open-area scene types in train_gen.** The one lever with a measured large effect is
+   scene diversity (7.7: chance → ROC-AUC 0.75–0.82 on unseen scenes), and the remaining
+   failure is on the open, non-canyon geometries (munich, etoile: ROC-AUC 0.66–0.79).
+   Caveat to decide first: adding roundabouts / plazas makes test_etoile_final an
+   in-distribution scene type instead of an unseen one (the generator excludes them on
+   purpose, §10 of phase1-data.md); the open types added must differ from etoile, or the
+   final test's meaning changes. Generation cost ≈ the train_gen run (Kaggle, ~6 h on 2 GPUs).
+2. **Self-supervised pretraining** (next-sweep prediction, already implemented:
+   `--pretrain N`). Cheap (one Kaggle version, TCN × 3 seeds), it is the pre-registered
+   with/without comparison, and it targets the over-fitting seen in 7.8. Expected gain is
+   uncertain; run it together with step 1's data when available.
+3. **Few-shot site adaptation on munich** (`beam/model/adapt.py`: fine-tune on run 0,
+   evaluate on runs 1–5; and one val_gen scene). Measures how much of the val_shift gap
+   one run of site data closes — the most direct remedy for the weakest split, and cheap.
+   Its result is reported beside the selection, not used for it (munich is a selection
+   split).
+4. **Augmentation ablation** (noise / offset / stretch / dropped sweeps, `--aug-off`): 4 ×
+   3 seeds. Diagnostic: it tells which augmentation carries the transfer, but improves the
+   model only if a part turns out harmful.
+5. **Conformal calibration** (`beam/model/conformal.py`, calibrated on val): needed for the
+   xApp's guarantees, but it does not change the ranking or the transfer; do it once, on the
+   final model, before test_etoile_final. Note the val→shift false-alarm drift in 7.3: a
+   val-calibrated set will under-cover on new scenes, which is itself worth reporting.
+
+Outside this list, two results point at cheap checks: LightGBM with absolute features
+transfers better than every relative-input model (7.6), so the planned `--absolute` TCN
+ablation should run early; and the selection rule's val dominance (7.7) should be revised
+before the next model comparison.
