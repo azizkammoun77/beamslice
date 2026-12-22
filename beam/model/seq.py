@@ -37,6 +37,8 @@ REL_SCALE = 10.0
 H_STEPS = tuple(D.h_steps(h) for h in D.HORIZONS_MS)
 MAX_H = max(H_STEPS)
 TOPK = 12                 # candidate beams for the re-ranking head (stage-1 choice)
+SWEEP_MS = D.SWEEP_MS     # sweep period of the measurements (reduced_sweep.py sets it
+                          # for evaluation; tss stays scaled by D.SWEEP_MS as in training)
 
 
 class Bank:
@@ -143,7 +145,7 @@ def measure(bank, idx, aug=False, rng=None, aug_off=()):
     real = clip_real_index(t, n_hist, MAX_H, s)                      # [B, L]
     L = real.shape[1]
     raw = bank.raw[r[:, None], real, u[:, None]] + offset[:, None, None]   # [B, L, 64]
-    step = int(round(D.SWEEP_MS / D.DT_MS))
+    step = int(round(SWEEP_MS / D.DT_MS))
     if aug:
         phase = g(rng.integers(0, step, B))
         sw = ((torch.arange(L, device=dev)[None, :] + phase[:, None]) % step) == 0

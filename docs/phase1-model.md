@@ -747,3 +747,59 @@ therefore in other actions:
    saved, compared with the reactive baseline at the same sweep period.
 2. **Two-gNB scenario** (later): a second gNB on the other side of the street or at
    another corner, so that blockage avoidance by handover becomes measurable.
+
+### 7.12 Reduced sweep: beam choice with fewer SSB sweeps (measurement overhead)
+
+`beam/model/reduced_sweep.py`, also run by `compare2.py` for every neural model. The full
+64-beam sweep runs every P = 20 / 40 / 80 / 160 ms instead of 20 ms; the measurements are
+rebuilt from the raw channel with that period (held sweep, serving beam, observable drop
+state); the serving-beam SNR is still monitored every 10 ms. At each 10 ms step:
+
+- **reactive@P:** the best beam of the latest sweep;
+- **TCN@P (zero-shot):** top-1 of the TCN's re-ranking head for 100 ms (its shortest
+  horizon), from its inputs at period P. The TCN was trained with 20 ms sweeps (and 20 %
+  dropped sweeps) and has no "best beam now" head, so this is a lower bound for a beam
+  predictor trained for reduced sweeps;
+- **oracle:** the true best beam. SNR loss = oracle SNR − served SNR.
+
+TCN: tcn_gen, 3 seeds. Re-inference at 20 ms reproduces the cached predictions exactly.
+
+| split | sweep ms | overhead saved | reactive top-1 % | TCN top-1 % | reactive SNR loss dB | TCN SNR loss dB | reactive p95 dB | TCN p95 dB |
+|---|---|---|---|---|---|---|---|---|
+| val | 20 | 0 % | 99.5 | 94.2 ± 0.5 | 0.03 | 0.16 ± 0.01 | 0.00 | 0.09 ± 0.06 |
+|  | 40 | 50 % | 98.4 | 93.6 ± 0.5 | 0.10 | 0.20 ± 0.01 | 0.00 | 0.19 ± 0.07 |
+|  | 80 | 75 % | 96.7 | 92.1 ± 0.4 | 0.21 | 0.26 ± 0.01 | 0.00 | 0.54 ± 0.12 |
+|  | 160 | 88 % | 93.5 | 88.8 ± 0.4 | 0.43 | 0.41 ± 0.03 | 0.58 | 1.33 ± 0.24 |
+| val_gen | 20 | 0 % | 99.3 | 89.9 ± 0.9 | 0.04 | 0.33 ± 0.03 | 0.00 | 1.45 ± 0.32 |
+|  | 40 | 50 % | 98.0 | 88.7 ± 1.0 | 0.12 | 0.40 ± 0.03 | 0.00 | 1.89 ± 0.34 |
+|  | 80 | 75 % | 95.8 | 86.3 ± 1.2 | 0.26 | 0.54 ± 0.04 | 0.00 | 2.81 ± 0.49 |
+|  | 160 | 88 % | 91.9 | 81.6 ± 1.6 | 0.53 | 0.84 ± 0.08 | 1.69 | 5.05 ± 0.87 |
+| val_shift | 20 | 0 % | 99.4 | 85.5 ± 1.5 | 0.03 | 0.44 ± 0.07 | 0.00 | 2.76 ± 0.45 |
+|  | 40 | 50 % | 98.5 | 84.3 ± 1.6 | 0.07 | 0.50 ± 0.08 | 0.00 | 3.07 ± 0.45 |
+|  | 80 | 75 % | 96.7 | 81.6 ± 1.7 | 0.17 | 0.63 ± 0.09 | 0.00 | 3.77 ± 0.41 |
+|  | 160 | 88 % | 93.8 | 76.9 ± 2.3 | 0.33 | 0.89 ± 0.14 | 0.35 | 5.36 ± 0.87 |
+| test_seen | 20 | 0 % | 99.5 | 94.5 ± 0.5 | 0.03 | 0.14 ± 0.01 | 0.00 | 0.06 ± 0.05 |
+|  | 40 | 50 % | 98.6 | 93.8 ± 0.5 | 0.08 | 0.17 ± 0.01 | 0.00 | 0.12 ± 0.06 |
+|  | 80 | 75 % | 96.8 | 92.1 ± 0.7 | 0.19 | 0.24 ± 0.01 | 0.00 | 0.37 ± 0.10 |
+|  | 160 | 88 % | 93.9 | 88.9 ± 0.9 | 0.38 | 0.37 ± 0.01 | 0.27 | 1.01 ± 0.18 |
+| test_cars | 20 | 0 % | 99.6 | 95.6 ± 0.4 | 0.02 | 0.12 ± 0.01 | 0.00 | 0.00 ± 0.00 |
+|  | 40 | 50 % | 98.9 | 95.0 ± 0.4 | 0.06 | 0.15 ± 0.01 | 0.00 | 0.02 ± 0.02 |
+|  | 80 | 75 % | 97.8 | 93.7 ± 0.5 | 0.14 | 0.20 ± 0.01 | 0.00 | 0.21 ± 0.10 |
+|  | 160 | 88 % | 95.6 | 91.3 ± 0.6 | 0.30 | 0.32 ± 0.01 | 0.00 | 0.62 ± 0.13 |
+| test_etoile (dev) | 20 | 0 % | 99.4 | 84.9 ± 1.2 | 0.08 | 2.35 ± 0.11 | 0.00 | 17.25 ± 0.12 |
+|  | 40 | 50 % | 98.5 | 84.2 ± 1.3 | 0.20 | 2.46 ± 0.13 | 0.00 | 17.72 ± 0.22 |
+|  | 80 | 75 % | 97.0 | 82.8 ± 1.4 | 0.41 | 2.64 ± 0.15 | 0.00 | 18.63 ± 0.57 |
+|  | 160 | 88 % | 94.3 | 79.7 ± 1.9 | 0.81 | 3.06 ± 0.20 | 0.31 | 20.91 ± 0.96 |
+
+**Findings.**
+- **The reactive baseline degrades gracefully.** At 160 ms (88 % of the sweep overhead
+  saved) it keeps 92–94 % top-1 and loses 0.3–0.5 dB on the selection splits (0.8 dB on
+  etoile). The channel's best beam changes slowly at these speeds.
+- **The zero-shot TCN is worse than reactive on top-1 and p95 loss at every period, on
+  every split.** On the selection splits, top-1 is 4.7–17 points lower. Mean loss ties
+  only at 160 ms on val, test_seen and test_cars (0.41 vs 0.43, 0.37 vs 0.38, 0.32 vs
+  0.30 dB); on val_gen and val_shift it is worse at every period. Reason: its beam head predicts the best beam 100 ms ahead among the top-12 of
+  the held sweep, not the best beam now.
+- **What a predictor would need to beat reactive:** a "best beam now" head (h = 0) trained
+  with a random sweep period (20–160 ms) as augmentation, so that it uses the 10 ms
+  serving-SNR trace between sweeps. That is a GPU run (Kaggle); the metric is ready for it.

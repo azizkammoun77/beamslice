@@ -12,7 +12,8 @@ test_etoile_final is never loaded).
 - Selection score per seed; pairwise model differences vs the seed spread.
 - CPU inference latency (one UE, and per sample at 8 / 64 UEs), 1 and THREADS threads.
 - Learning curves (selection score, train loss, per split) from the per-seed histories.
-- End-to-end proactive beam switching (proactive.py) for every model compared.
+- End-to-end proactive beam switching (proactive.py) and the reduced-sweep beam choice
+  (reduced_sweep.py, 20/40/80/160 ms sweeps) for every model compared.
 - --lgb: LightGBM refit (seed 0, all features and relative-only, the stage-1 params) on
   the same training splits, for the recall-vs-false-alarm rows.
 
@@ -491,6 +492,8 @@ def main(argv=None):
     ap.add_argument("--no-events", action="store_true", help="skip inference and event rows")
     ap.add_argument("--lgb", action="store_true")
     ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--no-sweep", action="store_true",
+                    help="skip the reduced-sweep metric (re-inference at 40/80/160 ms sweeps)")
     ap.add_argument("--report", action="store_true",
                     help="only print the markdown tables of stage2_compare_<name>.json")
     ap.add_argument("--rules", action="store_true",
@@ -555,6 +558,11 @@ def main(argv=None):
         res = proactive.evaluate(S, P_all)
         json.dump(res, open(os.path.join(OUT, f"proactive_{a.name}.json"), "w"), indent=1)
         log(f"wrote proactive_{a.name}.json (print: proactive.py --report --name {a.name})")
+    if not a.no_events and not a.no_sweep:   # reduced sweep (§7.12), every neural model
+        import reduced_sweep
+        res = reduced_sweep.run(a.tags, a.seeds, reduced_sweep.PERIODS)
+        json.dump(res, open(os.path.join(OUT, f"reduced_sweep_{a.name}.json"), "w"), indent=1)
+        log(f"wrote reduced_sweep_{a.name}.json (print: reduced_sweep.py --report --name {a.name})")
     path = os.path.join(OUT, f"stage2_compare_{a.name}.json")
     json.dump(out, open(path, "w"), indent=1, default=float)
     log(f"wrote {path}")
