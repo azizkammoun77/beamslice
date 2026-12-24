@@ -1274,3 +1274,128 @@ Event recall at val-fixed thresholds, h = 100 / 200 / 300 ms (realized FA/UE-min
   fraction), so a finer search might add a little; it is unlikely to close a 0.02 gap.
 - **Its val-fixed thresholds hold the budget better than LightGBM's on val_gen** (3.1–5.1
   FA/UE-min at the 5 budget), at similar recall.
+
+### 7.23 Deployability audit, Kaggle version 6 (hybrids) and the new ensembles
+
+**Are the rank ensembles causal?** Yes. `ensemble.val_cdf` maps each member's score through
+the empirical CDF of that member's **val** scores (per seed and horizon). It is a fixed
+lookup table built from unlabeled val scores and applied unchanged to every split; nothing
+of the evaluated split enters it. Only on val itself is the table fit on the scores it
+ranks, so it was rebuilt from other splits (LightGBM-all + TCN-window, rank 0.7 / 0.3):
+
+| CDF table from | corrected | val | val_gen | val_shift | test_etoile (dev) |
+|---|---|---|---|---|---|
+| val (used) | 0.1627 ± 0.0049 | 0.386 | 0.111 | 0.101 | 0.105 |
+| val_gen | 0.1624 ± 0.0050 | 0.388 | 0.111 | 0.100 | 0.105 |
+| val_shift | 0.1599 ± 0.0049 | 0.385 | 0.109 | 0.098 | 0.104 |
+| none (probability average 0.6 / 0.4) | 0.1602 ± 0.0038 | 0.372 | 0.115 | 0.096 | 0.092 |
+
+0.1627 holds. The recall and per-site calibration results (§7.19, §7.21) used the same
+val table.
+
+**Kaggle version 6** (3 seeds each; CPU re-inference of the hybrid matches Kaggle, max
+|Δ norm AP| 1.2e-5, which also checks the hand-feature path outside training):
+
+| model | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|
+| LightGBM-all (ref.) | 0.292 | 0.087 | 0.068 | **0.1202** | 0.094 |
+| `tcn --hand abs --target window --tol 2` | 0.320 ± 0.012 | 0.114 ± 0.006 | 0.083 ± 0.019 | **0.1438 ± 0.0066** | 0.052 ± 0.010 |
+| `tcn --absolute --aug-off offset --target window --tol 2` | 0.351 ± 0.037 | 0.094 ± 0.008 | 0.056 ± 0.005 | **0.1225 ± 0.0062** | 0.057 ± 0.016 |
+| `tcn --target window --tol 2 (§7.18)` | 0.310 ± 0.024 | 0.086 ± 0.009 | 0.057 ± 0.004 | **0.1147 ± 0.0040** | 0.040 ± 0.010 |
+| `tcn --hand abs` | 0.290 ± 0.018 | 0.088 ± 0.008 | 0.045 ± 0.011 | **0.1035 ± 0.0094** | 0.041 ± 0.002 |
+| `tcn (§7.15)` | 0.278 ± 0.009 | 0.073 ± 0.004 | 0.039 ± 0.006 | **0.0923 ± 0.0038** | 0.041 ± 0.005 |
+
+- **The hybrid with the window target is the best single model: 0.1438 ± 0.0066**, above
+  LightGBM-all (0.1202) by more than the seed spread. Munich 0.083 vs 0.068; etoile (dev)
+  0.052.
+- **The hand-crafted features and the window target stack.** Each alone gives about
+  +0.01–0.02 (hybrid +0.011, window +0.022); together +0.052 over the TCN.
+- **Without the offset augmentation, absolute inputs help the window TCN a little** (0.1225
+  vs 0.1147, within the seed spread). That fits the offset hypothesis of §7.17, but the
+  hand features are clearly better.
+
+**Ensembles with the hybrid** (`ensemble.py --nets tcn_win2_handabs_gen_geo tcn_win2_gen_geo
+--name hand`):
+
+| model | weights | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| LightGBM-all (seed-0 refit) | - | 0.292 | 0.087 | 0.073 | **0.1228** | 0.093 |
+| tcn_win2_handabs_gen_geo | - | 0.320 ± 0.012 | 0.114 ± 0.006 | 0.083 ± 0.019 | **0.1438 ± 0.0066** | 0.052 ± 0.010 |
+| tcn_win2_gen_geo | - | 0.310 ± 0.024 | 0.086 ± 0.009 | 0.057 ± 0.004 | **0.1147 ± 0.0040** | 0.040 ± 0.010 |
+| lgb_all+tcn_win2_handabs_gen_geo (prob) | 0.5/0.5 | 0.381 ± 0.006 | 0.139 ± 0.004 | 0.116 ± 0.011 | **0.1827 ± 0.0037** | 0.088 ± 0.013 |
+| lgb_all+tcn_win2_handabs_gen_geo (rank) | 0.5/0.5 | 0.397 ± 0.005 | 0.131 ± 0.005 | 0.111 ± 0.006 | **0.1795 ± 0.0061** | 0.096 ± 0.010 |
+| lgb_all+tcn_win2_handabs_gen_geo+tcn_win2_gen_geo (prob) | 0.4/0.4/0.2 | 0.388 ± 0.008 | 0.143 ± 0.002 | 0.119 ± 0.008 | **0.1875 ± 0.0047** | 0.088 ± 0.013 |
+| lgb_all+tcn_win2_handabs_gen_geo+tcn_win2_gen_geo (rank) | 0.5/0.4/0.1 | 0.402 ± 0.007 | 0.131 ± 0.004 | 0.115 ± 0.005 | **0.1823 ± 0.0053** | 0.098 ± 0.011 |
+
+- **Best two-member ensemble: LightGBM-all + hybrid-window, plain probability average 0.5 /
+  0.5: 0.1827 ± 0.0037.** It needs no lookup table at all. 0.5 is the peak of the weight
+  curve (0.1790 at 0.4 and 0.6). Leave-one-split-out picks 0.5 every time and beats both
+  members on every held-out split: val 0.381 (LGB 0.292, hybrid 0.320), val_gen 0.139
+  (0.087, 0.114), munich 0.116 (0.073, 0.083).
+- The three-member version (+ TCN-window, 0.4 / 0.4 / 0.2) scores 0.1875 ± 0.0047: +0.005,
+  within the spread, for twice the network cost. Not kept.
+
+Event recall at val-fixed thresholds (exact metric; recall %, h = 100 / 200 / 300 ms, with
+the realized FA/UE-min):
+
+| split | budget | LGB-all | hybrid-window | LGB + hybrid-window |
+|---|---|---|---|---|
+| val | 1 | 10 / 12 / 6 (0.0 / 0.6 / 0.5) | 28 / 16 / 10 (0.8 / 0.8 / 0.9) | 34 / 24 / 13 (0.9 / 0.8 / 0.8) |
+|  | 5 | 26 / 27 / 19 (2.0 / 2.1 / 3.1) | 45 / 31 / 22 (4.1 / 4.1 / 4.4) | 34 / 35 / 28 (0.9 / 2.0 / 3.5) |
+| val_gen | 1 | 12 / 12 / 8 (0.1 / 0.7 / 1.6) | 13 / 9 / 6 (3.5 / 3.7 / 3.8) | 24 / 15 / 8 (2.2 / 2.0 / 2.4) |
+|  | 5 | 24 / 19 / 15 (3.3 / 3.1 / 5.6) | 34 / 21 / 16 (14.2 / 12.4 / 11.5) | 24 / 23 / 17 (2.2 / 5.0 / 8.0) |
+| val_shift | 1 | 7 / 7 / 3 (0.0 / 0.4 / 0.6) | 9 / 7 / 3 (1.4 / 1.6 / 1.7) | 19 / 11 / 5 (1.3 / 0.8 / 0.8) |
+|  | 5 | 21 / 13 / 9 (1.9 / 2.0 / 2.3) | 22 / 14 / 11 (6.5 / 5.4 / 5.0) | 19 / 17 / 13 (1.3 / 2.3 / 3.0) |
+| test_etoile (dev) | 1 | 14 / 17 / 4 (0.0 / 0.1 / 0.2) | 5 / 4 / 4 (1.4 / 2.6 / 2.9) | 25 / 13 / 6 (0.5 / 0.6 / 1.4) |
+|  | 5 | 26 / 23 / 17 (1.1 / 1.4 / 4.1) | 18 / 15 / 14 (11.0 / 10.5 / 11.1) | 25 / 24 / 18 (0.5 / 2.2 / 5.0) |
+
+- **The ensemble holds its val-fixed false-alarm budget much better than the hybrid alone**
+  (val_gen at the 5 budget: 2.2 / 5.0 / 8.0 vs 14.2 / 12.4 / 11.5). At the 1 FA budget it
+  has the best 100 ms recall on every split (munich 19 % vs 7–9 %).
+
+**Per-site calibration of LightGBM-all + hybrid-window** (§7.21 method, 60 s of one run,
+val bias correction):
+
+val_gen, 1 FA/UE-min
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 24 / 15 / 8 | 2.2 / 2.0 / 2.4 | 9 % |
+| site + val bias correction, 60 s | 17 / 9 / 4 | 0.6 / 0.9 / 1.3 | 68 % |
+| oracle (test labels) | 17 / 10 / 4 | 0.5 / 0.8 / 0.8 | 100 % |
+
+val_gen, 5 FA/UE-min
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 24 / 22 / 17 | 2.2 / 5.0 / 8.0 | 54 % |
+| site + val bias correction, 60 s | 22 / 17 / 12 | 1.8 / 2.8 / 4.4 | 83 % |
+| oracle (test labels) | 22 / 20 / 13 | 1.8 / 3.4 / 4.2 | 100 % |
+
+munich, 1 FA/UE-min
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 19 / 11 / 5 | 1.3 / 0.8 / 0.8 | 54 % |
+| site + val bias correction, 60 s | 16 / 11 / 5 | 0.9 / 0.9 / 1.1 | 59 % |
+| oracle (test labels) | 15 / 11 / 5 | 0.5 / 0.8 / 0.9 | 100 % |
+
+munich, 5 FA/UE-min
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 19 / 17 / 13 | 1.3 / 2.3 / 3.0 | 100 % |
+| site + val bias correction, 60 s | 25 / 17 / 16 | 3.4 / 2.5 / 4.4 | 80 % |
+| oracle (test labels) | 21 / 18 / 15 | 2.1 / 2.8 / 4.2 | 100 % |
+
+- **With per-site calibration the ensemble reaches oracle-level recall at about the budget**
+  (val_gen at the 5 budget: 22 / 17 / 12 % at 1.8 / 2.8 / 4.4 FA, 83 % of cells within).
+
+**CPU latency** (single thread, 64 UEs):
+- hybrid TCN forward + its input features: 0.58 ms per UE (37 ms per call);
+- stage-1 features + 3 LightGBM boosters: 2.0 ms per UE, of which the features are 1.8 ms.
+  My feature code recomputes 1.3 s windows each call, so incremental features would cut
+  this a lot;
+- the ensemble shares the stage-1 features between its two members: ≈ 2.6 ms per UE as
+  measured (≈ 170 ms per 10 ms step for 64 UEs on one thread; 8 UEs: ≈ 25 ms). Real time
+  at 10 ms needs incremental features and a few threads, or a 20–50 ms decision period.
