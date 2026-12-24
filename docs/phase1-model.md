@@ -1022,3 +1022,104 @@ t, and they are appended unchanged to the TCN inputs):
 
 On this little data the hybrid learns and scores higher (+0.008, 1 seed: not conclusive;
 munich slightly lower). The full comparison is a Kaggle run.
+
+### 7.18 Kaggle version 5: multi-UE model and onset-window target
+
+`tcnx` and `tcn --target window --tol 2`, 3 seeds each, corrected rule. CPU re-inference
+matches the Kaggle files (max |Δ norm AP| 2.8e-5 for tcnx, 1.1e-6 for the window model).
+Onset normalized AP of the exact target (in drop at t+h, not in drop at t), mean over
+horizons; the window metric is the onset-window target (§7.14), for the exact models from
+their cached predictions.
+
+| model | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) | window metric val / val_gen / val_shift |
+|---|---|---|---|---|---|---|
+| LightGBM-all (ref.) | 0.292 | 0.087 | 0.068 | **0.1202** | 0.094 | - |
+| tcn_win2_gen_geo | 0.310 ± 0.024 | 0.086 ± 0.009 | 0.057 ± 0.004 | **0.1147 ± 0.0040** | 0.040 ± 0.010 | 0.328 / 0.106 / 0.055 |
+| tcn_abs_gen_geo | 0.299 ± 0.009 | 0.074 ± 0.002 | 0.040 ± 0.004 | **0.0955 ± 0.0025** | 0.041 ± 0.003 | 0.291 / 0.093 / 0.042 |
+| tcn_gen_geo | 0.278 ± 0.009 | 0.073 ± 0.004 | 0.039 ± 0.006 | **0.0923 ± 0.0038** | 0.041 ± 0.005 | 0.279 / 0.094 / 0.043 |
+| tcnx_gen_geo | 0.209 ± 0.004 | 0.061 ± 0.003 | 0.025 ± 0.003 | **0.0679 ± 0.0030** | 0.036 ± 0.001 | 0.217 / 0.078 / 0.031 |
+
+Event recall at val-fixed thresholds, **exact event metric** (warning h to h + 200 ms
+before the onset; §7.3), h = 100 / 200 / 300 ms, with the realized false alarms/UE-min:
+
+| split | budget | TCN recall % | FA/min | TCN-window recall % | FA/min | TCNX recall % | FA/min | LGB-all recall % | FA/min |
+|---|---|---|---|---|---|---|---|---|---|
+| val | 1 | 12 / 12 / 5 | 0.2 / 0.8 / 0.6 | 23 / 15 / 10 | 0.8 / 0.8 / 0.8 | 13 / 9 / 5 | 0.2 / 0.5 / 0.8 | 10 / 12 / 6 | 0.0 / 0.6 / 0.5 |
+|  | 5 | 32 / 30 / 17 | 1.3 / 2.9 / 3.4 | 41 / 30 / 21 | 4.0 / 4.2 / 3.5 | 28 / 27 / 18 | 1.8 / 3.5 / 3.8 | 26 / 27 / 19 | 2.0 / 2.1 / 3.1 |
+| val_gen | 1 | 11 / 10 / 4 | 0.3 / 1.0 / 1.0 | 12 / 7 / 6 | 3.3 / 3.4 / 3.7 | 12 / 8 / 5 | 0.4 / 0.7 / 1.1 | 12 / 12 / 8 | 0.1 / 0.7 / 1.6 |
+|  | 5 | 21 / 17 / 12 | 2.2 / 3.6 / 4.6 | 27 / 17 / 12 | 11.6 / 11.7 / 9.6 | 23 / 20 / 13 | 3.7 / 6.0 / 5.4 | 24 / 19 / 15 | 3.3 / 3.1 / 5.6 |
+| val_shift | 1 | 8 / 8 / 4 | 0.2 / 0.7 / 0.6 | 6 / 5 / 3 | 0.9 / 1.0 / 1.0 | 8 / 7 / 5 | 0.2 / 0.4 / 0.5 | 7 / 7 / 3 | 0.0 / 0.4 / 0.6 |
+|  | 5 | 15 / 13 / 9 | 1.6 / 2.5 / 2.2 | 16 / 11 / 7 | 4.3 / 4.0 / 3.3 | 15 / 14 / 11 | 1.7 / 2.9 / 2.3 | 21 / 13 / 9 | 1.9 / 2.0 / 2.3 |
+| test_seen | 1 | 21 / 21 / 9 | 0.2 / 0.5 / 0.3 | 23 / 14 / 8 | 0.7 / 0.6 / 0.6 | 23 / 19 / 14 | 0.4 / 0.6 / 0.8 | 23 / 21 / 11 | 0.3 / 0.7 / 0.5 |
+|  | 5 | 43 / 38 / 24 | 1.0 / 2.1 / 2.5 | 46 / 31 / 19 | 3.0 / 3.5 / 3.0 | 36 / 36 / 26 | 1.9 / 3.2 / 3.0 | 33 / 35 / 27 | 1.3 / 2.3 / 3.0 |
+| test_cars | 1 | 19 / 21 / 7 | 0.2 / 0.6 / 0.3 | 18 / 16 / 10 | 1.1 / 1.0 / 1.1 | 13 / 13 / 7 | 0.1 / 0.2 / 0.5 | 10 / 11 / 3 | 0.0 / 0.4 / 0.3 |
+|  | 5 | 37 / 38 / 18 | 1.3 / 1.9 / 2.4 | 38 / 33 / 20 | 3.6 / 3.5 / 2.9 | 26 / 30 / 18 | 1.3 / 1.9 / 2.2 | 28 / 29 / 20 | 1.3 / 1.0 / 2.0 |
+| test_etoile (dev) | 1 | 13 / 11 / 4 | 0.1 / 0.8 / 0.4 | 2 / 2 / 1 | 1.3 / 1.4 / 1.3 | 14 / 8 / 4 | 0.0 / 0.3 / 0.4 | 14 / 17 / 4 | 0.0 / 0.1 / 0.2 |
+|  | 5 | 22 / 20 / 11 | 0.7 / 2.9 / 5.2 | 10 / 7 / 5 | 5.5 / 5.8 / 4.2 | 22 / 22 / 15 | 1.0 / 4.7 / 4.8 | 26 / 23 / 17 | 1.1 / 1.4 / 4.1 |
+
+The same with the **window event metric** (`metrics.event_metrics(mode="window")`: warned
+if an alarm falls in the h steps before the onset; false alarm = an alarm, not in drop at t,
+with no onset within h + 200 ms; thresholds fixed on val in the same mode). A perfect
+window predictor scores recall 1.0 in both modes (checked), so the exact metric does not by
+itself penalize the window target.
+
+| split | budget | TCN recall % | FA/min | TCN-window recall % | FA/min | TCNX recall % | FA/min | LGB-all recall % | FA/min |
+|---|---|---|---|---|---|---|---|---|---|
+| val | 1 | 13 / 23 / 30 | 0.7 / 0.7 / 0.6 | 30 / 33 / 34 | 0.8 / 0.8 / 0.7 | 11 / 16 / 24 | 0.6 / 0.6 / 0.8 | 9 / 20 / 34 | 0.4 / 0.6 / 0.6 |
+|  | 5 | 36 / 43 / 48 | 2.6 / 2.6 / 2.9 | 44 / 51 / 53 | 3.3 / 4.1 / 4.7 | 29 / 42 / 49 | 3.1 / 3.2 / 3.9 | 36 / 44 / 49 | 3.1 / 1.9 / 2.2 |
+| val_gen | 1 | 8 / 12 / 15 | 0.7 / 0.8 / 0.7 | 17 / 20 / 21 | 3.3 / 3.3 / 3.3 | 9 / 10 / 16 | 0.8 / 0.6 / 1.0 | 9 / 14 / 24 | 0.4 / 0.5 / 0.9 |
+|  | 5 | 19 / 25 / 32 | 3.6 / 3.0 / 3.4 | 32 / 38 / 44 | 9.8 / 11.1 / 11.8 | 22 / 28 / 36 | 5.3 / 5.3 / 5.9 | 27 / 30 / 36 | 4.4 / 2.5 / 3.0 |
+| val_shift | 1 | 9 / 13 / 16 | 0.4 / 0.6 / 0.7 | 5 / 8 / 8 | 0.9 / 1.0 / 0.9 | 8 / 8 / 12 | 0.4 / 0.3 / 0.5 | 6 / 14 / 22 | 0.1 / 0.2 / 0.6 |
+|  | 5 | 20 / 22 / 24 | 2.0 / 2.2 / 2.8 | 16 / 20 / 22 | 3.2 / 3.9 / 4.1 | 21 / 22 / 28 | 2.2 / 2.7 / 3.2 | 28 / 28 / 35 | 2.3 / 1.7 / 1.9 |
+| test_seen | 1 | 12 / 24 / 34 | 0.5 / 0.5 / 0.6 | 30 / 34 / 37 | 0.7 / 0.6 / 0.6 | 10 / 16 / 30 | 0.8 / 0.7 / 0.9 | 9 / 27 / 40 | 0.3 / 0.6 / 0.7 |
+|  | 5 | 39 / 51 / 62 | 2.0 / 1.9 / 2.5 | 53 / 60 / 64 | 2.7 / 3.4 / 4.1 | 29 / 42 / 56 | 2.9 / 3.0 / 3.9 | 33 / 48 / 56 | 2.1 / 2.2 / 1.6 |
+| test_cars | 1 | 13 / 26 / 34 | 0.5 / 0.6 / 0.7 | 25 / 28 / 29 | 1.1 / 1.0 / 1.0 | 5 / 15 / 22 | 0.3 / 0.3 / 0.7 | 3 / 21 / 30 | 0.1 / 0.4 / 0.4 |
+|  | 5 | 33 / 43 / 53 | 2.1 / 1.8 / 2.1 | 41 / 47 / 52 | 3.0 / 3.3 / 3.8 | 21 / 35 / 46 | 2.0 / 1.8 / 2.0 | 31 / 41 / 45 | 1.8 / 1.0 / 1.7 |
+| test_etoile (dev) | 1 | 9 / 10 / 11 | 1.1 / 0.8 / 0.8 | 2 / 3 / 3 | 1.3 / 1.4 / 1.3 | 9 / 9 / 12 | 1.0 / 0.3 / 0.3 | 9 / 16 / 20 | 0.1 / 0.0 / 0.3 |
+|  | 5 | 17 / 21 / 24 | 3.8 / 2.8 / 2.5 | 9 / 13 / 15 | 4.4 / 5.7 / 6.3 | 19 / 24 / 28 | 4.2 / 4.6 / 4.6 | 24 / 30 / 32 | 3.6 / 1.3 / 1.9 |
+
+**Findings.**
+- **The onset-window target is the best single model under the corrected rule: 0.1147 ±
+  0.0040 vs 0.0923 ± 0.0038** for the same TCN with the exact target, judged on the exact
+  metric (gap beyond the seed spread). The gain is largest on munich (0.057 vs 0.039) and
+  val_gen (0.086 vs 0.073). It is also better on its own window metric (0.328 / 0.106 /
+  0.055 vs 0.279 / 0.094 / 0.043). It is close to LightGBM-all (0.120), but etoile (dev)
+  is unchanged (0.040).
+- **At a fixed false-alarm budget the gain holds only on canyon-like scenes.** With
+  thresholds fixed on val, the window model has the highest recall on val in both event
+  metrics. On test_seen and test_cars it is highest in the window metric; in the exact
+  metric it is mixed at 200–300 ms. Its threshold transfers badly to new scenes: val_gen
+  gets 3.3 FA/min at the 1 FA budget and 9.6–11.8 at the 5 budget; munich and etoile get
+  lower recall than the TCN or LightGBM. A per-scene threshold (calibration) is needed before its
+  AP gain becomes a deployable gain.
+- **The multi-UE model is worse: 0.0679 ± 0.0030,** lower on every split (val 0.209,
+  munich 0.025). Mixing the 8 UEs of a run did not help. Consistent with the weak cross-UE
+  lift of §7.13, the attention adds noise rather than a usable signal at this data size. I
+  do not pursue it further without a geometry-aware design (positions are excluded by
+  design here).
+
+### 7.19 Ensembles with the onset-window TCN
+
+As §7.16 (`ensemble.py --nets tcn_win2_gen_geo tcn_gen_geo --name win`).
+
+| model | weights | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| LightGBM-all (seed-0 refit) | - | 0.292 | 0.087 | 0.073 | **0.1228** | 0.093 |
+| tcn_win2_gen_geo | - | 0.310 ± 0.024 | 0.086 ± 0.009 | 0.057 ± 0.004 | **0.1147 ± 0.0040** | 0.040 ± 0.010 |
+| tcn_gen_geo | - | 0.278 ± 0.009 | 0.073 ± 0.004 | 0.039 ± 0.006 | **0.0923 ± 0.0038** | 0.041 ± 0.005 |
+| lgb_all+tcn_win2_gen_geo (prob) | 0.6/0.4 | 0.372 ± 0.013 | 0.115 ± 0.007 | 0.096 ± 0.003 | **0.1602 ± 0.0038** | 0.092 ± 0.007 |
+| lgb_all+tcn_win2_gen_geo (rank) | 0.7/0.3 | 0.386 ± 0.006 | 0.111 ± 0.005 | 0.101 ± 0.008 | **0.1627 ± 0.0049** | 0.105 ± 0.009 |
+| lgb_all+tcn_win2_gen_geo+tcn_gen_geo (prob) | 0.5/0.4/0.1 | 0.376 ± 0.014 | 0.117 ± 0.006 | 0.095 ± 0.002 | **0.1609 ± 0.0037** | 0.089 ± 0.009 |
+| lgb_all+tcn_win2_gen_geo+tcn_gen_geo (rank) | 0.6/0.3/0.1 | 0.386 ± 0.006 | 0.114 ± 0.003 | 0.097 ± 0.009 | **0.1623 ± 0.0047** | 0.100 ± 0.008 |
+
+- **Robustness (LGB + TCN-window, rank):** the corrected score is flat for LGB weights
+  0.5–0.8 (0.160–0.163). Leave-one-split-out (weight chosen on the other two splits)
+  beats both members on every held-out split: val 0.386 (LGB 0.292, TCN-window 0.310),
+  val_gen 0.111 (0.087, 0.086), munich 0.101 (0.073, 0.057).
+- **Best so far under the corrected rule: LightGBM-all + TCN-window, rank average 0.7 /
+  0.3: 0.1627 ± 0.0049** (LightGBM alone 0.1228). etoile (dev) 0.105 vs 0.093; it was not
+  used for the choice.
+- **Event recall at val-fixed thresholds (exact metric):** higher than LightGBM on val
+  (5 FA/min: 38 / 39 / 29 % vs 26 / 27 / 19 %). Like its window member, it overshoots the
+  false-alarm budget on val_gen (7–10 FA/min at the 5 budget). Threshold calibration per
+  scene is the next blocker.

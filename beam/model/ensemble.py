@@ -169,8 +169,9 @@ def main(argv=None):
     ap.add_argument("--nets", nargs="+", default=list(NETS))
     ap.add_argument("--no-events", action="store_true")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--name", default="geo", help="output: OUT/ensemble_<name>.json")
     a = ap.parse_args(argv)
-    path = os.path.join(OUT, "ensemble_geo.json")
+    path = os.path.join(OUT, f"ensemble_{a.name}.json")
     if not a.report:
         res = run(a.seeds, a.nets, not a.no_events)
         json.dump(res, open(path, "w"), indent=1)

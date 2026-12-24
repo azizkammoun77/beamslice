@@ -139,9 +139,9 @@ def oracle(B):
     return outcome(B, lambda b: (b["best"], np.ones(len(b["best"]), bool)))
 
 
-def val_thresholds(S, P_seed, j, h):
+def val_thresholds(S, P_seed, j, h, mode="exact"):
     import compare2 as C
-    pts = C.event_curve(S["val"][0], h, P_seed["val"][0][:, j])
+    pts = C.event_curve(S["val"][0], h, P_seed["val"][0][:, j], mode)
     return {fa: C.thr_at(pts, fa) for fa in FA_TARGETS}
 
 
@@ -157,6 +157,7 @@ def evaluate(S, preds):
             for j, h in enumerate(D.HORIZONS_MS):
                 k = D.h_steps(h)
                 thr = val_thresholds(S, P, j, h)
+                thr_w = val_thresholds(S, P, j, h, "window")
                 for n in S["eval"]:
                     p, rk = P[n]
                     for fa in FA_TARGETS:
@@ -170,6 +171,9 @@ def evaluate(S, preds):
                             return policy_snr(b, a, beam, k)
                         o = outcome(B[n], fn)
                         o.update(recall=e["event_recall"], fa_per_min=e["false_alarms_per_min"])
+                        ew = M.event_metrics(S[n][0], k, p[:, j] >= thr_w[fa], mode="window")
+                        o.update(recall_window=ew["event_recall"],
+                                 fa_per_min_window=ew["false_alarms_per_min"])
                         cell = R.setdefault(n, {}).setdefault(str(h), {}).setdefault(f"{fa:g}", {})
                         for key, v in o.items():
                             cell.setdefault(key, []).append(float(v))

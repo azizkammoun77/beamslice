@@ -100,8 +100,14 @@ def _runs_of_ones(x):
     return np.flatnonzero(d == 1), np.flatnonzero(d == -1)
 
 
-def event_metrics(split, h, alarm, dt_ms=10.0, tol=EVENT_TOL):
+def event_metrics(split, h, alarm, dt_ms=10.0, tol=EVENT_TOL, mode="exact"):
     """Event warnings and false alarms for one horizon (stride-1 splits only).
+
+    mode "exact" (default, matched to the in-drop-at-t+h target) is described below.
+    mode "window" (matched to the onset-window target): warned event = an alarm at some t
+    in [onset-h, onset-1]; false alarm = an alarm at t, not in drop at t, with no drop onset
+    in (t - tol, t + h + tol] (alarms during an ongoing drop are neither warnings nor false
+    alarms, as the onset subset of the AP metrics).
 
     alarm: bool per sample of split.index (the model's prediction for t+h).
     Warned event: an alarm at some t in [onset-h-tol, onset-h].
@@ -125,14 +131,22 @@ def event_metrics(split, h, alarm, dt_ms=10.0, tol=EVENT_TOL):
             lab = d["drop"][:, u]
             st, _ = _runs_of_ones(lab)
             for t0 in st:
-                lo, hi = t0 - h - tol, t0 - h
+                lo, hi = (t0 - h, t0 - 1) if mode == "window" else (t0 - h - tol, t0 - h)
                 if lo < ts[0] or hi > ts[-1]:
                     continue                       # warning window not fully observable
                 n_ev += 1
                 n_warn += bool(a[lo:hi + 1].any())
-            near = np.convolve(lab.astype(np.int32), np.ones(2 * tol + 1, np.int32), "same") > 0
-            ok = np.zeros(T, dtype=bool)                  # drop within +-tol of t+h
-            ok[:T - h] = near[h:]
+            if mode == "window":                      # an onset in (t - tol, t + h + tol]
+                on = np.zeros(T + 1, np.int64)
+                on[st + 1] = 1
+                cs = np.cumsum(on)                    # cs[j] = onsets at steps < j
+                tt = np.arange(T)
+                ok = (cs[np.clip(tt + h + tol + 1, 0, T)] - cs[np.clip(tt - tol + 1, 0, T)]) > 0
+                ok |= lab.astype(bool)
+            else:
+                near = np.convolve(lab.astype(np.int32), np.ones(2 * tol + 1, np.int32), "same") > 0
+                ok = np.zeros(T, dtype=bool)              # drop within +-tol of t+h
+                ok[:T - h] = near[h:]
             n_ep += len(_runs_of_ones(a)[0])
             fs, fe = _runs_of_ones(a & ~ok)
             per_s = int(round(1000.0 / dt_ms))

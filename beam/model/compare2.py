@@ -95,13 +95,13 @@ def predictions(tag, seeds, S, cfg):
 # --------------------------------------------------------------------------- #
 # event recall vs false alarms
 # --------------------------------------------------------------------------- #
-def event_curve(split, h, p):
+def event_curve(split, h, p, mode="exact"):
     """[(thr, recall, fa_per_min)] over a grid of this split's score quantiles."""
     k = D.h_steps(h)
     grid = np.unique(np.quantile(p, 1 - np.logspace(-4.5, np.log10(0.5), N_THR)))
     pts = []
     for thr in grid:
-        e = M.event_metrics(split, k, p >= thr)
+        e = M.event_metrics(split, k, p >= thr, mode=mode)
         pts.append((float(thr), e["event_recall"], e["false_alarms_per_min"]))
     return pts
 
