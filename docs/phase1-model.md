@@ -908,3 +908,60 @@ the realized false alarms/UE-min (TCN models: mean over 3 seeds; LightGBM: seed 
 - **Event recall:** TCN-abs is higher at the 1 FA/min point but also raises more alarms than
   budgeted on new scenes (val_gen at 100 ms: 17 % recall at 1.2 FA/min, against 11 % at
   0.3 for the TCN). At 5 FA/min the three models are close.
+
+### 7.16 Ensembles of LightGBM-all and the TCNs (no new training)
+
+`beam/model/ensemble.py`, on the cached CPU predictions. For each TCN seed s, members are
+combined with the LightGBM-all seed-0 refit, in one of two ways:
+- **prob:** weighted mean of the drop probabilities;
+- **rank:** weighted mean of each member's rank, i.e. its empirical CDF on val (a fixed,
+  deployable transform).
+
+Weights are a grid on the simplex (step 0.1), chosen by the corrected selection score. The
+selection-split numbers are therefore in-sample for one or two weights; test_etoile was not
+used for the choice. Onset normalized AP, mean over horizons, mean ± std over the 3 TCN
+seeds.
+
+| model | weights | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| LightGBM-all (seed-0 refit) | - | 0.292 | 0.087 | 0.073 | **0.1228** | 0.093 |
+| tcn_gen_geo | - | 0.278 ± 0.009 | 0.073 ± 0.004 | 0.039 ± 0.006 | **0.0923 ± 0.0038** | 0.041 ± 0.005 |
+| tcn_abs_gen_geo | - | 0.299 ± 0.009 | 0.074 ± 0.002 | 0.040 ± 0.004 | **0.0955 ± 0.0025** | 0.041 ± 0.003 |
+| lgb_all+tcn_gen_geo (prob) | 0.7/0.3 | 0.331 ± 0.003 | 0.098 ± 0.002 | 0.076 ± 0.006 | **0.1349 ± 0.0023** | 0.092 ± 0.001 |
+| lgb_all+tcn_gen_geo (rank) | 0.9/0.1 | 0.313 ± 0.002 | 0.091 ± 0.002 | 0.077 ± 0.008 | **0.1297 ± 0.0042** | 0.100 ± 0.007 |
+| lgb_all+tcn_gen_geo+tcn_abs_gen_geo (prob) | 0.6/0.2/0.2 | 0.348 ± 0.002 | 0.103 ± 0.002 | 0.082 ± 0.007 | **0.1431 ± 0.0039** | 0.092 ± 0.003 |
+| lgb_all+tcn_gen_geo+tcn_abs_gen_geo (rank) | 0.8/0.1/0.1 | 0.328 ± 0.002 | 0.095 ± 0.003 | 0.074 ± 0.005 | **0.1317 ± 0.0029** | 0.096 ± 0.003 |
+
+**Is the gain real or in-sample?**
+- **Weight sensitivity (LGB + TCN, prob):** the corrected score is flat for LGB weights
+  0.6–0.8 (0.133–0.135) and above LightGBM alone (0.123) for 0.4–0.9.
+- **Leave-one-split-out** (weight chosen on the other two selection splits, scored on the
+  held-out one): val 0.331 (LGB 0.292, TCN 0.278), val_gen 0.098 (0.087, 0.073), val_shift
+  0.072 (0.073, 0.039). So it gains on val and val_gen and ties LightGBM on munich.
+
+Event recall at thresholds fixed on val, h = 100 / 200 / 300 ms, with the realized false
+alarms/UE-min:
+
+| split | budget | LGB-all recall % | FA/min | TCN recall % | FA/min | LGB+TCN recall % | FA/min | LGB+TCN+TCN-abs recall % | FA/min |
+|---|---|---|---|---|---|---|---|---|---|
+| val | 1 FA/min | 10 / 12 / 6 | 0.0 / 0.6 / 0.5 | 12 / 12 / 5 | 0.2 / 0.8 / 0.6 | 10 / 10 / 5 | 0.0 / 0.5 / 0.5 | 21 / 11 / 4 | 0.6 / 0.4 / 0.5 |
+|  | 5 FA/min | 26 / 27 / 19 | 2.0 / 2.1 / 3.1 | 32 / 30 / 17 | 1.3 / 2.9 / 3.4 | 27 / 25 / 17 | 1.3 / 1.7 / 2.8 | 27 / 25 / 17 | 1.1 / 1.7 / 2.5 |
+| val_gen | 1 FA/min | 12 / 12 / 8 | 0.1 / 0.7 / 1.6 | 11 / 10 / 4 | 0.3 / 1.0 / 1.0 | 11 / 12 / 6 | 0.1 / 0.5 / 1.2 | 18 / 11 / 6 | 1.6 / 0.4 / 1.2 |
+|  | 5 FA/min | 24 / 19 / 15 | 3.3 / 3.1 / 5.6 | 21 / 17 / 12 | 2.2 / 3.6 / 4.6 | 22 / 17 / 13 | 2.8 / 2.3 / 4.6 | 22 / 16 / 13 | 2.4 / 2.1 / 4.2 |
+| val_shift | 1 FA/min | 7 / 7 / 3 | 0.0 / 0.4 / 0.6 | 8 / 8 / 4 | 0.2 / 0.7 / 0.6 | 6 / 7 / 3 | 0.0 / 0.3 / 0.5 | 14 / 7 / 3 | 1.0 / 0.3 / 0.5 |
+|  | 5 FA/min | 21 / 13 / 9 | 1.9 / 2.0 / 2.3 | 15 / 13 / 9 | 1.6 / 2.5 / 2.2 | 18 / 12 / 9 | 1.8 / 1.4 / 1.5 | 17 / 12 / 10 | 1.4 / 1.2 / 1.3 |
+| test_etoile (dev) | 1 FA/min | 14 / 17 / 4 | 0.0 / 0.1 / 0.2 | 13 / 11 / 4 | 0.1 / 0.8 / 0.4 | 11 / 12 / 4 | 0.0 / 0.1 / 0.1 | 22 / 12 / 4 | 0.6 / 0.1 / 0.1 |
+|  | 5 FA/min | 26 / 23 / 17 | 1.1 / 1.4 / 4.1 | 22 / 20 / 11 | 0.7 / 2.9 / 5.2 | 25 / 22 / 13 | 1.0 / 1.8 / 3.3 | 25 / 22 / 13 | 0.9 / 1.9 / 3.2 |
+
+**Findings.**
+- **Best under the corrected rule: LGB + TCN + TCN-abs, prob, weights 0.6 / 0.2 / 0.2:
+  0.1431 ± 0.0039** (LightGBM alone 0.1228; LGB + TCN 0.1349 ± 0.0023). The gain over
+  LightGBM is on val (+0.056) and val_gen (+0.016); munich +0.009.
+- **On etoile (dev) the probability ensembles are flat** (0.092 vs 0.093). The rank
+  ensembles are slightly higher (0.096–0.100), but they were not selected.
+- **Event recall does not improve with the AP gain.** At the val-fixed thresholds the
+  ensembles warn as many drops as the best single model or fewer (5 FA/min, val:
+  27 / 25 / 17 % vs the TCN's 32 / 30 / 17 %), with fewer realized false alarms. The AP
+  gain is in the ranking below the strict low-false-alarm end.
+- The TCNs add what LightGBM misses on the canyon-like scenes; neither model transfers to
+  etoile.
