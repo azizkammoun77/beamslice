@@ -864,3 +864,47 @@ version 4, same rule and data).
 - **Smoke test:** `--quick`, 2 epochs; tag `tcn_quick_win2_gen_geo`. It trains, and both
   metrics are written. No conclusion at that size. The comparison is a Kaggle run:
   `SPECS = ['tcn --target window --tol 2']`, 3 seeds, against `tcn_gen_geo`.
+
+### 7.15 Absolute + relative inputs, under the corrected rule (Kaggle version 4)
+
+`tcn` and `tcn --absolute`, 3 seeds each, early stopping on the corrected (geometric) rule;
+CPU re-inference matches the Kaggle files (max |Δ norm AP| 1e-5). Onset normalized AP, mean
+over horizons, mean ± std over seeds (LightGBM: means only in its result file).
+
+| model | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|
+| LightGBM-all (ref.) | 0.292 | 0.087 | 0.068 | **0.1202** | 0.094 |
+| tcn_abs_gen_geo | 0.299 ± 0.009 | 0.074 ± 0.002 | 0.040 ± 0.004 | **0.0955 ± 0.0025** | 0.041 ± 0.003 |
+| tcn_gen_geo | 0.278 ± 0.009 | 0.073 ± 0.004 | 0.039 ± 0.006 | **0.0923 ± 0.0038** | 0.041 ± 0.005 |
+| tcn_gen (old stopping rule, §7.2) | 0.325 | 0.072 | 0.027 | 0.0848 ± 0.0074 | 0.043 |
+
+Event recall at thresholds fixed on val for 1 and 5 FA/UE-min, h = 100 / 200 / 300 ms, with
+the realized false alarms/UE-min (TCN models: mean over 3 seeds; LightGBM: seed 0 refit).
+
+| split | budget | TCN recall % | FA/min | TCN-abs recall % | FA/min | LGB-all recall % | FA/min |
+|---|---|---|---|---|---|---|---|
+| val | 1 FA/min | 12 / 12 / 5 | 0.2 / 0.8 / 0.6 | 19 / 16 / 6 | 0.4 / 0.9 / 0.8 | 10 / 12 / 6 | 0.0 / 0.6 / 0.5 |
+|  | 5 FA/min | 32 / 30 / 17 | 1.3 / 2.9 / 3.4 | 32 / 32 / 17 | 1.1 / 2.8 / 3.1 | 26 / 27 / 19 | 2.0 / 2.1 / 3.1 |
+| val_gen | 1 FA/min | 11 / 10 / 4 | 0.3 / 1.0 / 1.0 | 17 / 13 / 7 | 1.2 / 1.6 / 2.1 | 12 / 12 / 8 | 0.1 / 0.7 / 1.6 |
+|  | 5 FA/min | 21 / 17 / 12 | 2.2 / 3.6 / 4.6 | 23 / 20 / 13 | 3.4 / 5.1 / 5.5 | 24 / 19 / 15 | 3.3 / 3.1 / 5.6 |
+| val_shift | 1 FA/min | 8 / 8 / 4 | 0.2 / 0.7 / 0.6 | 10 / 9 / 7 | 0.8 / 0.9 / 0.9 | 7 / 7 / 3 | 0.0 / 0.4 / 0.6 |
+|  | 5 FA/min | 15 / 13 / 9 | 1.6 / 2.5 / 2.2 | 14 / 14 / 10 | 1.7 / 2.6 / 2.2 | 21 / 13 / 9 | 1.9 / 2.0 / 2.3 |
+| test_seen | 1 FA/min | 21 / 21 / 9 | 0.2 / 0.5 / 0.3 | 30 / 25 / 12 | 0.7 / 0.9 / 0.8 | 23 / 21 / 11 | 0.3 / 0.7 / 0.5 |
+|  | 5 FA/min | 43 / 38 / 24 | 1.0 / 2.1 / 2.5 | 42 / 39 / 25 | 1.2 / 2.5 / 2.7 | 33 / 35 / 27 | 1.3 / 2.3 / 3.0 |
+| test_cars | 1 FA/min | 19 / 21 / 7 | 0.2 / 0.6 / 0.3 | 23 / 21 / 8 | 0.5 / 0.5 / 0.6 | 10 / 11 / 3 | 0.0 / 0.4 / 0.3 |
+|  | 5 FA/min | 37 / 38 / 18 | 1.3 / 1.9 / 2.4 | 34 / 38 / 20 | 1.0 / 1.9 / 2.1 | 28 / 29 / 20 | 1.3 / 1.0 / 2.0 |
+| test_etoile (dev) | 1 FA/min | 13 / 11 / 4 | 0.1 / 0.8 / 0.4 | 19 / 16 / 7 | 0.2 / 1.3 / 1.2 | 14 / 17 / 4 | 0.0 / 0.1 / 0.2 |
+|  | 5 FA/min | 22 / 20 / 11 | 0.7 / 2.9 / 5.2 | 23 / 22 / 16 | 0.6 / 2.9 / 6.1 | 26 / 23 / 17 | 1.1 / 1.4 / 4.1 |
+
+**Findings.**
+- **Absolute inputs: +0.003 (0.0955 vs 0.0923), within the seed spread (± 0.006 combined).**
+  The gain is on val (0.299 vs 0.278); val_gen and val_shift are unchanged. Absolute inputs
+  do not close the gap to LightGBM-all.
+- **The rule change helped more than the inputs.** Early stopping on the corrected rule
+  raised the TCN from 0.0848 to 0.0923, mostly on munich (val_shift 0.027 → 0.039), at the
+  cost of val (0.325 → 0.278).
+- **LightGBM-all still leads clearly (0.120),** mainly on munich (0.068 vs 0.040) and etoile
+  (0.094 vs 0.041).
+- **Event recall:** TCN-abs is higher at the 1 FA/min point but also raises more alarms than
+  budgeted on new scenes (val_gen at 100 ms: 17 % recall at 1.2 FA/min, against 11 % at
+  0.3 for the TCN). At 5 FA/min the three models are close.
