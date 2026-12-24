@@ -1141,3 +1141,136 @@ Best so far under the corrected rule: **LightGBM-all + TCN-window, rank 0.7 / 0.
    val.
 3. **Multi-UE:** dropped in its current form (§7.18).
 4. **Reduced sweep:** a "best beam now" head trained with random sweep periods (§7.12).
+
+### 7.21 Per-site threshold calibration (best ensemble)
+
+`beam/model/calibrate.py`. Score: LightGBM-all + TCN-window, rank 0.7 / 0.3 (§7.19), per
+TCN seed. A site calibrates its own alarm threshold on the **first m seconds of one of its
+runs**, using only the drops it has **observed** there: the observable drop state from the
+reported serving SNR, never the ground truth. The threshold is the lowest one whose observed
+false alarms per UE-minute stay within the budget.
+- **Evaluation:** ground truth, on the site's other runs. val_gen: 5 scenes × 2 runs, 1
+  calibrates and the other tests. munich: 1 run calibrates and the other 5 test. Every run
+  takes a turn; means over rotations and 3 seeds. Exact event metric.
+- **Bias correction:** observed labels undercount drops, so the observed false-alarm rate
+  is too low. Measured on val at the val threshold: true FA 0.63 vs observed-label FA 0.41 per UE-min at the val threshold;
+  true FA 3.78 vs observed-label FA 3.17 per UE-min at the val threshold. The ratio true / observed rescales the site's target (budget /
+  ratio).
+- **Oracle:** the threshold chosen on the test runs' own ground truth, the best any single
+  threshold can do.
+- One run is 60 s × 8 UEs, so 60 s of calibration = 8 UE-minutes.
+
+**val_gen, 1 FA/UE-min** (recall % and realized FA, h = 100 / 200 / 300 ms; last column: %
+of (site, run, seed, horizon) cells within budget)
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 13 / 7 / 5 | 1.8 / 0.8 / 1.4 | 37 % |
+| site, first 20 s of 1 run | 14 / 9 / 4 | 1.9 / 1.3 / 0.9 | 49 % |
+| site, first 60 s of 1 run | 11 / 8 / 4 | 1.1 / 1.2 / 0.8 | 51 % |
+| site + val bias correction, 20 s | 11 / 8 / 4 | 1.3 / 1.1 / 0.9 | 59 % |
+| site + val bias correction, 60 s | 9 / 7 / 4 | 0.8 / 0.8 / 0.9 | 64 % |
+| oracle (test labels) | 8 / 7 / 4 | 0.5 / 0.6 / 0.7 | 100 % |
+
+**val_gen, 5 FA/UE-min**
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 31 / 21 / 13 | 10.0 / 8.1 / 7.0 | 18 % |
+| site, first 20 s of 1 run | 24 / 17 / 10 | 6.4 / 5.0 / 4.3 | 59 % |
+| site, first 60 s of 1 run | 24 / 17 / 10 | 5.8 / 4.9 / 4.2 | 51 % |
+| site + val bias correction, 20 s | 21 / 16 / 10 | 4.7 / 4.2 / 4.2 | 69 % |
+| site + val bias correction, 60 s | 21 / 15 / 10 | 4.4 / 4.0 / 4.0 | 72 % |
+| oracle (test labels) | 20 / 16 / 11 | 3.9 / 4.0 / 4.3 | 100 % |
+
+**munich, 1 FA/UE-min**
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 10 / 4 / 3 | 0.7 / 0.4 / 0.8 | 93 % |
+| site, first 20 s of 1 run | 17 / 10 / 4 | 2.0 / 2.1 / 0.9 | 37 % |
+| site, first 60 s of 1 run | 18 / 9 / 4 | 1.9 / 1.7 / 0.9 | 31 % |
+| site + val bias correction, 20 s | 14 / 9 / 4 | 1.5 / 1.6 / 0.9 | 43 % |
+| site + val bias correction, 60 s | 13 / 6 / 4 | 1.1 / 0.8 / 1.0 | 57 % |
+| oracle (test labels) | 10 / 7 / 3 | 0.8 / 0.7 / 0.8 | 100 % |
+
+**munich, 5 FA/UE-min**
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 23 / 12 / 7 | 3.1 / 2.7 / 2.6 | 100 % |
+| site, first 20 s of 1 run | 32 / 22 / 13 | 7.1 / 6.3 / 4.8 | 44 % |
+| site, first 60 s of 1 run | 30 / 22 / 13 | 5.7 / 5.8 / 4.5 | 44 % |
+| site + val bias correction, 20 s | 29 / 19 / 13 | 5.6 / 5.0 / 4.8 | 61 % |
+| site + val bias correction, 60 s | 28 / 18 / 12 | 4.7 / 4.4 / 4.5 | 70 % |
+| oracle (test labels) | 27 / 18 / 13 | 4.3 / 4.4 / 4.3 | 100 % |
+
+**How much local data?** munich with 1, 2 or 3 whole calibration runs (bias-corrected),
+tested on the same 3 other runs:
+
+| threshold | recall % | FA/UE-min | FA within budget (cells %) |
+|---|---|---|---|
+| val-fixed | 23 / 12 / 8 | 3.1 / 2.7 / 2.6 | 100 % |
+| site + val bias correction, 60 s | 27 / 18 / 12 | 4.7 / 4.4 / 4.5 | 74 % |
+| site + val bias correction, 120 s | 27 / 19 / 13 | 4.7 / 4.6 / 4.7 | 59 % |
+| site + val bias correction, 180 s | 27 / 19 / 12 | 4.6 / 4.5 / 4.4 | 70 % |
+| oracle (test labels) | 27 / 18 / 12 | 4.2 / 4.3 / 4.2 | 100 % |
+
+**Findings.**
+- **The val-fixed threshold fails on generated scenes and is too cautious on munich.**
+  val_gen at the 5 budget realizes 10.0 / 8.1 / 7.0 FA/UE-min (18 % of cells within
+  budget); munich realizes 2.6–3.1 and leaves recall unused (23 / 12 / 7 % vs the oracle's
+  27 / 18 / 13 %).
+- **Plain site calibration overshoots.** It halves the val_gen overshoot but stays above
+  budget, and on munich it makes things worse (4.5–7.1 FA/UE-min). The cause is the
+  observed-label bias, not too little data.
+- **Site calibration with the val bias correction reaches oracle-level recall at about the
+  budget on both site types.** With 60 s of one run, val_gen at the 5 budget gets
+  21 / 15 / 10 % at 4.4 / 4.0 / 4.0 FA (oracle 20 / 16 / 11 % at 3.9–4.3); munich gets
+  28 / 18 / 12 % at 4.7 / 4.4 / 4.5 (oracle 27 / 18 / 13 %).
+- **Individual cells still miss the budget 26–43 % of the time.** The residual is
+  run-to-run variation of the test runs, so more calibration data does not fix it.
+- **Minutes needed: about 1 minute of one run (8 UE-minutes).** 20 s is noticeably worse
+  (val_gen at the 5 budget: 4.7 / 4.2 / 4.2 FA, 69 % within). 2–3 minutes add nothing on
+  munich.
+- **For deployment:** calibrate per site after about 1 min, with the bias ratio from val,
+  and keep a safety margin (e.g. target 0.8 × budget) if the budget must hold per run.
+  Online re-calibration as drops accumulate is the natural next step.
+
+### 7.22 Random Forest baseline (same 62 features as LightGBM)
+
+`beam/model/rf_reference.py`. Same features and training splits (train + train_gen), one
+forest per horizon. 200 trees with 50 % bootstrap samples per tree (CPU budget, 2 threads).
+(min_samples_leaf, max_features) was chosen on seed 0 from {5, 20, 50} × {sqrt, 0.33} by
+the corrected score:
+
+| setting | val | val_gen | val_shift | corrected (geometric) |
+|---|---|---|---|---|
+| (5, 0.33) | 0.275 | 0.071 | 0.051 | **0.1001** |
+| (5, sqrt) | 0.240 | 0.065 | 0.048 | 0.0914 |
+| (20, 0.33) | 0.215 | 0.069 | 0.045 | 0.0875 |
+| (50, 0.33) | 0.166 | 0.065 | 0.037 | 0.0733 |
+| (20, sqrt) | 0.161 | 0.060 | 0.037 | 0.0707 |
+| (50, sqrt) | 0.112 | 0.054 | 0.031 | 0.0575 |
+
+Chosen (5, 0.33), 3 seeds: **0.1004 ± 0.0004** (val 0.275, val_gen 0.071, val_shift 0.051;
+test_etoile dev 0.077 ± 0.002).
+
+Event recall at val-fixed thresholds, h = 100 / 200 / 300 ms (realized FA/UE-min):
+
+| split | 1 FA/min | FA/min | 5 FA/min | FA/min |
+|---|---|---|---|---|
+| val | 9 / 10 / 3 | 0.1 / 0.4 / 0.6 | 22 / 25 / 15 | 2.0 / 2.8 / 2.9 |
+| val_gen | 11 / 12 / 4 | 0.0 / 0.5 / 0.8 | 22 / 19 / 15 | 3.1 / 3.7 / 5.1 |
+| val_shift | 7 / 9 / 2 | 0.0 / 0.3 / 0.3 | 20 / 15 / 11 | 2.4 / 2.6 / 2.1 |
+| test_etoile (dev) | 14 / 16 / 1 | 0.0 / 0.1 / 0.1 | 25 / 24 / 15 | 1.1 / 3.3 / 3.2 |
+
+**Findings.**
+- **On the same features the Random Forest is below LightGBM-all (0.100 vs 0.120)** but
+  above the plain TCN (0.092) and the TCN-abs (0.096). The gap to LightGBM is on val
+  (0.275 vs 0.292), val_gen (0.071 vs 0.087) and munich (0.051 vs 0.068). Boosting, not
+  the feature set alone, gives LightGBM its edge.
+- **The best setting is at the edge of the grid** (smallest leaves, larger feature
+  fraction), so a finer search might add a little; it is unlikely to close a 0.02 gap.
+- **Its val-fixed thresholds hold the budget better than LightGBM's on val_gen** (3.1–5.1
+  FA/UE-min at the 5 budget), at similar recall.
