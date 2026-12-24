@@ -109,6 +109,9 @@ def parse(argv=None):
     ap.add_argument("--tol", type=int, default=0, choices=[0, 1, 2],
                     help="--target window: onsets within this many steps outside the window "
                          "are ignored in training")
+    ap.add_argument("--hand", default=None, choices=["abs", "all"],
+                    help="hybrid: the stage-1 hand-crafted features (absolute ones, or all 62) as "
+                         "extra per-step inputs, un-augmented (tag suffix _hand<set>)")
     ap.add_argument("--select-rule", default=SELECT_RULE, choices=SELECT_RULES,
                     help="early stopping / selection rule (default: the corrected geometric "
                          "mean; 'mean' = the pre-registered rule of the first stage-2 round)")
@@ -133,6 +136,7 @@ def parse(argv=None):
                     f"{f'_b{a.batch}' if a.batch != 512 else ''}{'_quick' if a.quick else ''}"
                     f"{f'_r{a.runs}' if a.runs and not a.quick else ''}"
                     f"{f'_win{a.tol}' if a.target == 'window' else ''}"
+                    f"{f'_hand{a.hand}' if a.hand else ''}"
                     f"{train_suffix(a.train_splits)}"
                     f"{'_geo' if a.select_rule == 'geometric' else ''}")
     return a, aug_off, tag

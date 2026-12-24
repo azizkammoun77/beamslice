@@ -965,3 +965,60 @@ alarms/UE-min:
   gain is in the ranking below the strict low-false-alarm end.
 - The TCNs add what LightGBM misses on the canyon-like scenes; neither model transfers to
   etoile.
+
+### 7.17 Why LightGBM-all transfers better than the TCN
+
+`beam/model/lgb_explain.py`. LightGBM-all is refit per horizon (stage-1 parameters, seed 0,
+train + train_gen); its onset normalized AP is val 0.292, val_gen
+0.087, val_shift 0.073 (test_etoile dev
+0.093). The 62 features fall into six groups:
+- **gain share:** split gain in training;
+- **permutation drop:** loss of onset normalized AP when the group's columns are permuted
+  jointly (mean over horizons and 3 permutations; % of the split's AP);
+- **SHAP share:** mean |contribution| (LightGBM `pred_contrib`) on munich onset samples.
+
+| group (n features) | gain share (training) | perm. drop val | val_gen | val_shift | test_etoile (dev) | SHAP share (val_shift) | the TCN sees it? |
+|---|---|---|---|---|---|---|---|
+| abs_level (20) | 15 % | 0.251 (86 %) | 0.056 (64 %) | 0.060 (82 %) | 0.059 (63 %) | 39 % | no (relative inputs); --absolute: yes, but shifted by the +-6 dB offset augmentation |
+| serving_dyn (16) | 6 % | 0.212 (72 %) | 0.039 (45 %) | 0.060 (82 %) | 0.065 (70 %) | 13 % | yes (serving deltas over the 1 s window) |
+| sweep_rel (12) | 6 % | 0.186 (64 %) | 0.050 (58 %) | 0.047 (64 %) | 0.026 (28 %) | 18 % | yes (relative sweep map, detection mask) |
+| beam_id (3) | 3 % | 0.144 (49 %) | 0.037 (43 %) | 0.035 (48 %) | 0.058 (62 %) | 16 % | yes (serving-beam one-hot) |
+| beam_hist (3) | 1 % | 0.058 (20 %) | 0.013 (15 %) | 0.012 (17 %) | 0.004 (5 %) | 2 % | yes (tss, new-sweep flag, one-hot history) |
+| drop_state (8) | 68 % | 0.009 (3 %) | 0.002 (3 %) | 0.008 (11 %) | 0.003 (3 %) | 12 % | yes (obs_drop, obs_gap scalars) |
+
+**Findings.**
+- **The absolute level drives the onset predictions on every scene.** It is the serving
+  SNR and its 5–100-step mean/min/max, plus the top / mean / min sweep levels. Permuting it
+  removes 86 % of the AP on val, 64 % on val_gen and 82 % on munich, and it holds the
+  largest SHAP share (39 %). Serving dynamics matter as much on munich (82 %), but the TCN
+  sees those, so the gap lies in the absolute levels and how they combine with the
+  dynamics: permuting one group also breaks its interactions with the others.
+- **The observable drop state dominates training gain but not onsets.** It holds 68 % of
+  the gain (obs_drop_now alone 51 %), yet permuting it costs only 3–11 % of the onset AP:
+  it separates ongoing drops, not new ones.
+- **The TCN sees every group except the absolute level.** Its inputs are relative by
+  design; with `--absolute` it gets the absolute sweep and serving levels, but shifted by
+  the ±6 dB random offset augmentation. A ±6 dB jitter is wider than the level differences
+  that matter, so it removes most of the absolute information. This fits §7.15: TCN-abs
+  gains on val only, not on munich.
+- **The importance profile is the same on munich as on val.** Munich is not a different
+  mechanism; it is the same mechanism read through absolute levels, which the TCN cannot
+  see.
+- **Proposed hybrid:** give the TCN the stage-1 features as extra per-step inputs, computed
+  from the un-augmented reported measurements (as LightGBM sees them) and standardized
+  with training statistics. `--hand abs` adds the 23 absolute features (20 levels + 3 beam
+  ids); `--hand all` adds all 62.
+- **Cheaper ablation of the same idea:** `tcn --absolute --aug-off offset`, which keeps the
+  absolute inputs but drops the offset augmentation.
+
+**Hybrid learning check** (`--runs 3`: the first 3 runs per split, 6 training runs, 1 seed,
+CPU, normal early stopping; tests: the hand features at t do not depend on anything after
+t, and they are appended unchanged to the TCN inputs):
+
+| model | best epoch / run | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| tcn | 14 / 23 | 0.195 | 0.010 | 0.060 | 0.0482 | 0.026 |
+| tcn --hand abs | 25 / 34 | 0.214 | 0.016 | 0.052 | 0.0565 | 0.025 |
+
+On this little data the hybrid learns and scores higher (+0.008, 1 seed: not conclusive;
+munich slightly lower). The full comparison is a Kaggle run.

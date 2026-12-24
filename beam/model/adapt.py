@@ -108,7 +108,7 @@ def main(argv=None):
     loaded = {}
     res = {}
     for seed in a.seeds:
-        net = S2.Net(meta["model"], f_in, meta.get("n_ue"))
+        net = S2.net_from_config(meta)
         net.load_state_dict(torch.load(os.path.join(a.out, "models",
                                                     f"stage2_{a.tag}_seed{seed}.pt"),
                                        map_location="cpu"))

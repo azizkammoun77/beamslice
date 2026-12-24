@@ -154,8 +154,14 @@ MULTI_UE = ("tcnx",)          # models whose samples come in groups of the U UEs
 
 
 class Net(nn.Module):
-    def __init__(self, kind, f_in, n_ue=None):
+    def __init__(self, kind, f_in, n_ue=None, hand=None):
+        """hand: dict(names, mean, std) of the stage-1 hand-crafted inputs (hybrid; f_in
+        includes them); kept as buffers so a checkpoint carries its standardization."""
         super().__init__()
+        self.hand_names = list(hand["names"]) if hand else None
+        if hand:
+            self.register_buffer("hand_mean", torch.as_tensor(np.asarray(hand["mean"], np.float32)))
+            self.register_buffer("hand_std", torch.as_tensor(np.asarray(hand["std"], np.float32)))
         self.enc = CNNEnc(f_in) if kind == "cnngru" else MLPEnc(f_in)
         self.temporal = {"gru": GRUTemporal, "cnngru": GRUTemporal, "tcn": CausalTCN,
                          "tcnx": CausalTCN, "transformer": TinyTransformer}[kind]()
@@ -176,6 +182,14 @@ class Net(nn.Module):
         nh = len(Q.H_STEPS)
         return dict(drop=self.drop(z), beam=self.beam(z).reshape(-1, nh, D.N_BEAM),
                     snr=self.snr(z), next_sweep=self.next_sweep(z), z=z)
+
+
+def net_from_config(cfg):
+    """The Net of a run config (models/*.config.json or a per-seed result's config)."""
+    f_in = cfg.get("f_in") or (Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if cfg["absolute"] else 0))
+    hand = (dict(names=cfg["hand_names"], mean=cfg["hand_mean"], std=cfg["hand_std"])
+            if cfg.get("hand_names") else None)
+    return Net(cfg["model"], f_in, cfg.get("n_ue"), hand)
 
 
 def masked_beam_logits(logits, cand):
@@ -226,9 +240,13 @@ def predict(net, split, bank, absolute, rows=None):
         assert len(idx) % U == 0 and (g[:, :, [0, 2]] == g[:, :1, [0, 2]]).all(), \
             "multi-UE prediction needs every UE of each (run, t)"
         eb = EVAL_BATCH // U * U
+    hb = bool(getattr(net, "hand_names", None))
+    if hb and bank.hand is None:      # hybrid: the hand-crafted inputs, train standardization
+        bank.add_hand([split], net.hand_names, net.hand_mean.cpu().numpy(),
+                      net.hand_std.cpu().numpy())
     P, R, S, Bs = [], [], [], []
     for i in range(0, len(idx), eb):
-        x, tg, _ = Q.batch(bank, idx[i:i + eb], absolute=absolute)
+        x, tg, _ = Q.batch(bank, idx[i:i + eb], absolute=absolute, hand=hb)
         out = net(x)
         P.append(torch.sigmoid(out["drop"]))
         lg = masked_beam_logits(out["beam"], tg["cand"])
@@ -299,6 +317,7 @@ def evaluate_all(net, S, absolute):
 # --------------------------------------------------------------------------- #
 def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off=(),
               on_epoch=None, deadline=None, select_rule=runspec.SELECT_RULE):
+    hand = S.get("hand")              # hybrid: dict(names, mean, std) or None
     """Early stopping on the selection score (patience PATIENCE, at most max_epochs), the
     best checkpoint restored. LR: linear warm-up over the first epoch (per step), then
     ReduceLROnPlateau on the selection score (task phase) or cosine decay (pretraining,
@@ -306,10 +325,11 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
     epoch is started if it would end after it (info["stopped"] = "deadline")."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if absolute else 0)
+    f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if absolute else 0) + (
+        len(hand["names"]) if hand else 0)
     bank = S["train_bank"]
     U = bank.U if kind in MULTI_UE else None        # multi-UE: batches of whole groups
-    net = Net(kind, f_in, U).to(DEVICE)
+    net = Net(kind, f_in, U, hand).to(DEVICE)
     bs = BATCH // U * U if U else BATCH
     hist = []
     info = dict(best_epoch=None, epochs_run=0, stopped="max_epochs", device=str(DEVICE))
@@ -340,7 +360,7 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
             t0, tot, nb = time.time(), 0.0, 0
             for i in range(0, len(idx) - bs + 1, bs):
                 x, tg, m = Q.batch(bank, idx[i:i + bs], aug=aug, rng=rng, absolute=absolute,
-                                   aug_off=aug_off, tie=U or 1)
+                                   aug_off=aug_off, tie=U or 1, hand=bool(hand))
                 out = net(x)
                 loss = loss_fn(out, tg, m)
                 opt.zero_grad()
@@ -385,9 +405,10 @@ def train_one(kind, S, seed, absolute, aug, pretrain_epochs, max_epochs, aug_off
     return net, best, hist, info
 
 
-def load_all(quick, absolute, train_splits=None, runs=None):
+def load_all(quick, absolute, train_splits=None, runs=None, hand=None):
     """Splits and banks: training (train [+ train_gen], or `train_splits` for the training
-    data ablation), selection and dev-test splits."""
+    data ablation), selection and dev-test splits. hand ("abs" / "all"): the hybrid's
+    stage-1 features on every bank, standardized with the training bank's statistics."""
     mr = 1 if quick else runs
     train_names = runspec.train_splits(train_splits)
     select = D.available(D.SELECT_SPLITS)
@@ -402,6 +423,14 @@ def load_all(quick, absolute, train_splits=None, runs=None):
         sp = D.load_split(n, max_runs=mr)
         S[n] = (sp, Q.Bank([sp]).to(DEVICE))
         log(f"{n}: {len(sp)} samples")
+    if hand:
+        import features as F
+        names = Q.hand_names(hand, list(F.run_features(tr[0].runs[0]).keys()))
+        mean, std = S["train_bank"].add_hand(tr, names)
+        for n in evals:
+            S[n][1].add_hand([S[n][0]], names, mean, std)
+        S["hand"] = dict(names=names, mean=mean, std=std)
+        log(f"hand-crafted inputs ({hand}): {len(names)} features")
     log(f"train {train_names}: {len(S['train_bank'].index)} samples (stride {D.TRAIN_STRIDE})")
     return S
 
@@ -428,7 +457,7 @@ def main(argv=None):
         log(f"device {DEVICE}" + (f" ({torch.cuda.get_device_name(DEVICE)})"
                                   if DEVICE.type == "cuda" else f", {THREADS} threads"))
         Q.TARGET, Q.WINDOW_TOL = a.target, a.tol      # drop target used in training
-        S = load_all(a.quick, a.absolute, a.train_splits, a.runs)
+        S = load_all(a.quick, a.absolute, a.train_splits, a.runs, a.hand)
         hyper = dict(hid=HID, batch=BATCH, eval_batch=EVAL_BATCH, lr=LR, wd=WD, max_epochs=a.epochs,
                      patience=PATIENCE, plateau_factor=PLATEAU_FACTOR,
                      plateau_patience=PLATEAU_PATIENCE, min_lr=MIN_LR, warmup="1 epoch",
@@ -438,7 +467,11 @@ def main(argv=None):
         config = dict(model=a.model, tag=tag, absolute=a.absolute, aug=not a.no_aug,
                       aug_off=list(aug_off), pretrain=a.pretrain, quick=a.quick, runs=a.runs,
                       threads=THREADS,
-                      f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0),
+                      f_in=Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if a.absolute else 0)
+                      + (len(S["hand"]["names"]) if a.hand else 0),
+                      hand=a.hand, hand_names=S["hand"]["names"] if a.hand else None,
+                      hand_mean=S["hand"]["mean"].tolist() if a.hand else None,
+                      hand_std=S["hand"]["std"].tolist() if a.hand else None,
                       n_ue=S["train_bank"].U if a.model in MULTI_UE else None,
                       train_splits=S["train"], select_splits=S["select"], eval_splits=S["eval"],
                       select_rule=runspec.SELECT_RULE_TEXT[a.select_rule],

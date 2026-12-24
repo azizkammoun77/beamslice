@@ -69,6 +69,25 @@ class Bank:
         self.index = torch.from_numpy(np.concatenate(idx))
         self.R, self.T, self.U, _ = self.raw.shape
         self.names = [sp.name for sp in splits]
+        self.hand = None              # hand-crafted features [R, T, U, Fh] (add_hand)
+
+    def add_hand(self, splits, names, mean=None, std=None):
+        """Stage-1 hand-crafted features (features.run_features: causal, from the reported
+        un-augmented measurements) for every step, standardized (mean / std from these
+        runs if not given: the training bank's), stored as float16. Returns (mean, std)."""
+        import features as F
+        arr = []
+        for sp in splits:
+            for d in sp.runs:
+                f = F.run_features(d)
+                arr.append(np.stack([np.asarray(f[k], np.float32) for k in names], -1))
+        H = np.stack(arr)
+        if mean is None:
+            flat = H.reshape(-1, len(names))
+            mean, std = flat.mean(0), flat.std(0) + 1e-6
+        H = np.clip((H - mean) / std, -10, 10).astype(np.float16)
+        self.hand = torch.from_numpy(H).to(self.device)
+        return np.asarray(mean, np.float32), np.asarray(std, np.float32)
 
     SERIES = ("raw", "drop", "best_beam", "best_snr", "obs_drop", "obs_gap")
 
@@ -77,6 +96,8 @@ class Bank:
         stays on the CPU (it is drawn with the numpy rng)."""
         for k in self.SERIES:
             setattr(self, k, getattr(self, k).to(device))
+        if self.hand is not None:
+            self.hand = self.hand.to(device)
         return self
 
     @property
@@ -122,7 +143,7 @@ def realistic_t(x):
 from runspec import AUG_PARTS  # noqa: E402,F401
 
 
-def measure(bank, idx, aug=False, rng=None, aug_off=(), tie=1):
+def measure(bank, idx, aug=False, rng=None, aug_off=(), tie=1, hand=False):
     """Batch of samples -> realistic measurements over the clip (and the horizon).
 
     idx [B, 3] (run, ue, t). Returns dict of clip tensors over L = LEAD + WINDOW + MAX_H
@@ -134,6 +155,8 @@ def measure(bank, idx, aug=False, rng=None, aug_off=(), tie=1):
     tie: samples come in groups of `tie` consecutive rows (the UEs of one run at one time,
     multi-UE models); the time stretch and the sweep phase are shared within a group (one
     clock, one gNB sweep), offset / noise / dropped sweeps stay per UE. tie=1: unchanged.
+    hand: also the bank's hand-crafted features at every clip step's real time (hybrid
+    models; un-augmented, like LightGBM's).
     """
     B = len(idx)
     dev = bank.device                   # the numpy draws are made on the CPU, then moved:
@@ -185,13 +208,27 @@ def measure(bank, idx, aug=False, rng=None, aug_off=(), tie=1):
     # under noise / dropped sweeps; the gap is offset-invariant)
     obs_drop = bank.obs_drop[r[:, None], real, u[:, None]]
     obs_gap = bank.obs_gap[r[:, None], real, u[:, None]]
-    return dict(sweep_obs=realistic_t(held), serving_obs=realistic_t(serv), serving_beam=beam,
-                tss_ms=tss, new_sweep=sw.float(), raw_serv=raw_serv, real=real, s=s,
-                offset=offset, obs_drop=obs_drop, obs_gap=obs_gap)
+    out = dict(sweep_obs=realistic_t(held), serving_obs=realistic_t(serv), serving_beam=beam,
+               tss_ms=tss, new_sweep=sw.float(), raw_serv=raw_serv, real=real, s=s,
+               offset=offset, obs_drop=obs_drop, obs_gap=obs_gap)
+    if hand:
+        assert bank.hand is not None, "hybrid model: call bank.add_hand first"
+        out["hand"] = bank.hand[r[:, None], real, u[:, None]].float()
+    return out
 
 
 N_STEP_FEATURES = 3 * D.N_BEAM + 7
 N_ABS_FEATURES = D.N_BEAM + 1
+HAND_SETS = ("abs", "all")    # --hand: the stage-1 absolute features, or all 62
+
+
+def hand_names(kind, all_names):
+    """Stage-1 feature names of a --hand set (all_names: features.run_features order)."""
+    if kind == "all":
+        return list(all_names)
+    from ablation import ABSOLUTE
+    assert kind == "abs", kind
+    return [n for n in all_names if n in ABSOLUTE]
 
 
 def step_features(m, absolute=False):
@@ -226,6 +263,8 @@ def step_features(m, absolute=False):
     feats = [rel, det.float(), onehot, scal]
     if absolute:
         feats += [sw / 50.0, sv[:, :, None] / 50.0]
+    if "hand" in m:                   # hybrid: standardized hand-crafted features
+        feats.append(m["hand"][:, sl])
     return torch.cat(feats, dim=2)
 
 
@@ -303,9 +342,9 @@ def next_sweep_target(m):
     return rel, det.float()
 
 
-def batch(bank, idx, aug=False, rng=None, absolute=False, aug_off=(), tie=1):
+def batch(bank, idx, aug=False, rng=None, absolute=False, aug_off=(), tie=1, hand=False):
     """(inputs [B, W, F], targets dict, measurement dict) for one batch of samples."""
     if tie > 1:
         assert len(idx) % tie == 0
-    m = measure(bank, idx, aug=aug, rng=rng, aug_off=aug_off, tie=tie)
+    m = measure(bank, idx, aug=aug, rng=rng, aug_off=aug_off, tie=tie, hand=hand)
     return step_features(m, absolute), targets(bank, idx, m), m

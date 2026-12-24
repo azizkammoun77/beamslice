@@ -133,6 +133,34 @@ def test_window_target_matches_split():
     finally:
         Q.TARGET, Q.WINDOW_TOL = "exact", 0
 
+def test_hand_features_causal_and_batched():
+    """Hybrid inputs: the stage-1 features at t do not depend on anything after t, and a
+    hand batch carries them (standardized) as the last per-step channels."""
+    import copy
+    import features as F
+    sp, bank = _val()
+    d = sp.runs[0]
+    t = 600
+    e = copy.deepcopy(d)
+    rng = np.random.default_rng(0)
+    for k in ("serving_obs", "sweep_obs", "obs_drop", "obs_gap"):
+        e[k][t + 1:] = rng.normal(0, 20, e[k][t + 1:].shape).astype(e[k].dtype)
+    e["serving_beam"][t + 1:] = rng.integers(0, D.N_BEAM, e["serving_beam"][t + 1:].shape)
+    fa, fb = F.run_features(d), F.run_features(e)
+    for k in fa:
+        assert np.allclose(np.asarray(fa[k])[: t + 1], np.asarray(fb[k])[: t + 1]), k
+    names = Q.hand_names("abs", list(fa))
+    b = Q.Bank([sp])
+    mean, std = b.add_hand([sp], names)
+    idx = torch.from_numpy(sp.index[_pick(sp, 64)])
+    x0, _, _ = Q.batch(b, idx)
+    x1, _, _ = Q.batch(b, idx, hand=True)
+    assert x1.shape[2] == x0.shape[2] + len(names)
+    assert torch.equal(x1[:, :, :x0.shape[2]], x0)
+    r, u, tt = idx[0].tolist()
+    ref = (np.asarray([np.asarray(fa[k])[tt, u] for k in names]) - mean) / std
+    assert np.allclose(x1[0, -1, x0.shape[2]:].numpy(), ref, atol=2e-2)
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

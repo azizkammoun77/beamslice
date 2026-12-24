@@ -78,7 +78,7 @@ def model_beams(tag, seed, spP, P, cfg):
     import stage2 as S2
     Q.SWEEP_MS = float(P)
     f_in = Q.N_STEP_FEATURES + (Q.N_ABS_FEATURES if cfg["absolute"] else 0)
-    net = S2.Net(cfg["model"], f_in, cfg.get("n_ue"))
+    net = S2.net_from_config(cfg)
     net.load_state_dict(torch.load(os.path.join(OUT, "models", f"stage2_{tag}_seed{seed}.pt"),
                                    map_location="cpu"))
     net.to(S2.DEVICE)
