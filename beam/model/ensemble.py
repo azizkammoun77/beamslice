@@ -7,6 +7,10 @@ every net with LightGBM:
 - prob: weighted mean of the drop probabilities;
 - rank: weighted mean of val-CDF ranks (each member's score mapped through its empirical
   CDF on val, per horizon: the same fixed transform on every split, deployable).
+  Deployability (checked 2026-12-24): the lookup table is built from the members' val
+  scores only (no labels, nothing from the evaluated split) and stored with the model; with
+  the table from val_gen or val_shift instead, LGB-all + TCN-window scores 0.1624 / 0.1599
+  (val table 0.1627), and the plain probability average 0.1602.
 Weights: grid on the simplex (step 0.1), chosen by the corrected selection score
 (geometric mean over val / val_gen / val_shift of the onset normalized AP, mean over
 horizons), averaged over seeds. The reported selection-split scores are therefore

@@ -85,11 +85,13 @@ def sites(name, sp):
     return out
 
 
-def ensemble_scores(splits):
+def ensemble_scores(splits, members=MEMBERS, weights=WEIGHTS, method="rank"):
+    """Ensemble score per seed and split: rank = val-CDF ranks (ensemble.val_cdf, a fixed
+    lookup table from val), prob = plain probability average."""
     import ensemble as E
-    P = E.load_preds(splits, list(SEEDS), [MEMBERS[1]])
-    R = E.val_cdf(P)
-    return {s: {n: E.combine(R, MEMBERS, WEIGHTS, s, [n])[n] for n in splits} for s in SEEDS}
+    P = E.load_preds(splits, list(SEEDS), list(members[1:]))
+    R = E.val_cdf(P) if method == "rank" else P
+    return {s: {n: E.combine(R, members, weights, s, [n])[n] for n in splits} for s in SEEDS}
 
 
 def thr_for(view, p, k, fa):
@@ -98,13 +100,14 @@ def thr_for(view, p, k, fa):
     return C.thr_at(pts, fa)
 
 
-def run():
+def run(members=MEMBERS, weights=WEIGHTS, method="rank"):
     import compare2 as C
     splits = ["val", "val_gen", "val_shift"]
     assert runspec.FINAL_SPLIT not in splits
     S = {n: D.load_split(n) for n in splits}
-    SC = ensemble_scores(splits)
-    res = dict(members=list(MEMBERS), weights=list(WEIGHTS), calib_s=list(CALIB_S), cells=[])
+    SC = ensemble_scores(splits, members, weights, method)
+    res = dict(members=list(members), weights=list(weights), method=method,
+               calib_s=list(CALIB_S), cells=[])
     for s in SEEDS:
         val_thr, ratio = {}, {}
         for j, h in enumerate(D.HORIZONS_MS):
@@ -209,10 +212,14 @@ def report(path):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--members", nargs="+", default=list(MEMBERS))
+    ap.add_argument("--weights", type=float, nargs="+", default=list(WEIGHTS))
+    ap.add_argument("--method", choices=["rank", "prob"], default="rank")
+    ap.add_argument("--name", default="site", help="output: OUT/calibrate_<name>.json")
     a = ap.parse_args(argv)
-    path = os.path.join(OUT, "calibrate_site.json")
+    path = os.path.join(OUT, f"calibrate_{a.name}.json")
     if not a.report:
-        res = run()
+        res = run(a.members, a.weights, a.method)
         json.dump(res, open(path, "w"), indent=1)
         log(f"wrote {path}")
     report(path)
