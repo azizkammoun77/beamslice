@@ -1123,3 +1123,21 @@ As §7.16 (`ensemble.py --nets tcn_win2_gen_geo tcn_gen_geo --name win`).
   (5 FA/min: 38 / 39 / 29 % vs 26 / 27 / 19 %). Like its window member, it overshoots the
   false-alarm budget on val_gen (7–10 FA/min at the 5 budget). Threshold calibration per
   scene is the next blocker.
+
+### 7.20 Next steps (after §7.15–7.19)
+
+Best so far under the corrected rule: **LightGBM-all + TCN-window, rank 0.7 / 0.3, 0.1627 ±
+0.0049**; best single network: **TCN-window, 0.1147 ± 0.0040**.
+
+1. **Kaggle (GPU):** test the hybrid with and without the window target, plus the cheaper
+   test of the offset hypothesis (§7.17). Each spec has its own baseline: hybrid vs
+   `tcn_gen_geo`; hybrid + window vs `tcn_win2_gen_geo`; absolute without offset + window
+   vs `tcn_win2_gen_geo`.
+   `SPECS = ['tcn --hand abs --target window --tol 2', 'tcn --hand abs',
+   'tcn --absolute --aug-off offset --target window --tol 2']`, 3 seeds, no LightGBM.
+2. **Per-scene threshold calibration:** the AP gains (window target, ensembles) do not
+   survive val-fixed thresholds on new scenes (val_gen false alarms 2–3× the budget). The
+   conformal step (`conformal.py`) should calibrate per scene or adapt online, not only on
+   val.
+3. **Multi-UE:** dropped in its current form (§7.18).
+4. **Reduced sweep:** a "best beam now" head trained with random sweep periods (§7.12).
