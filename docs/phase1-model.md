@@ -1567,3 +1567,35 @@ calibration holds the budget (3.1–4.2 FA) at 11–13 % recall.
 numbers (test_etoile dev: ensemble ≈ 0.11 onset normalized AP vs 0.39–0.41 on val). A
 result in that range would confirm phase 1 as "canyon-grade, transfer-limited"; a much
 lower one would mean the dev split was optimistic.
+
+### 7.27 Recommended final phase-1 model
+
+**LightGBM-window + hybrid TCN, probability average 0.6 / 0.4** (frozen in §7.24; per seed
+s: LightGBM on the 62 stage-1 features with the onset-window target, and `tcn --hand abs
+--target window --tol 2`).
+
+- **Score.** Corrected selection score **0.1961 ± 0.0027**, the best of everything tried:
+  LightGBM-window 0.1572, hybrid TCN 0.1438, LightGBM-all 0.1202, TCN 0.0923. Per split:
+  val 0.414, val_gen 0.146, munich 0.125; etoile (dev) 0.109. Robust in the weight and in
+  leave-one-split-out (§7.24).
+- **Recall at a false-alarm budget** (val-fixed thresholds, h = 100 / 200 / 300 ms):
+  - val: 22 / 19 / 11 % at 1 FA/UE-min and 42 / 32 / 27 % at 5, against 14 / 13 / 10 % and
+    30 / 28 / 27 % for LightGBM-window;
+  - munich: 12 / 8 / 3 % and 27 / 19 / 13 %.
+- **False alarms on new scenes need per-site calibration.**
+  - With val-fixed thresholds, val_gen realizes 10 FA/UE-min at the 5 budget and etoile
+    (dev) 6–7.
+  - With 60 s of local data (observed drops, val bias ratio), val_gen gets 4.1 / 3.7 / 4.3
+    FA at 19 / 11 / 8 % recall, which is the oracle threshold's recall (19 / 12 / 9 %);
+    munich gets 4.5 / 4.3 / 4.6 FA at 25 / 17 / 13 % (oracle 27 / 18 / 13 %).
+  - Deploy with per-site thresholds, not val-fixed ones.
+- **Coverage.** Mondrian conformal sets cover 90 % on canyon scenes and 70–88 % on new
+  scenes (§7.25); recalibrate per site as for the thresholds.
+- **CPU latency** (single thread, 64 UEs): about 2.6 ms per UE as measured. The shared
+  stage-1 features take 1.8 ms of that with non-incremental code, the LightGBM boosters
+  0.2 ms and the TCN 0.6 ms. For 8 UEs that is ≈ 25 ms per decision; real time at a 10 ms
+  period needs incremental features (or a 20–50 ms decision period).
+- **Why not a single model.** LightGBM-window alone is simpler and only 0.04 lower; the
+  network adds recall on val / val_gen and munich robustness for 0.6 ms per UE. If
+  simplicity matters more than 0.04, LightGBM-window is the fallback.
+- **Final exam:** protocol §7.26, one command, pending your approval.
