@@ -1549,6 +1549,19 @@ It writes `experiments/results/phase1_4/final_exam_test_etoile_final.json` and p
 table. A dry run of the same command on `test_etoile` (dev; `--split test_etoile`, no
 `--approved`) checks the pipeline beforehand.
 
+**Dry run on test_etoile (dev)**, done 2026-12-25 with the frozen files (`final_exam.py exam`):
+
+| h ms | onset norm AP | window norm AP | val-fixed @1 recall / FA | @5 | site-calibrated @1 | @5 | Mondrian coverage drops / no-drops |
+|---|---|---|---|---|---|---|---|
+| 100 | 0.070 ± 0.010 | 0.074 ± 0.009 | 4 % / 0.2 | 20 % / 6.9 | 6 % / 0.8 | 13 % / 3.1 | 70 % / 73 % |
+| 200 | 0.118 ± 0.010 | 0.125 ± 0.011 | 4 % / 0.5 | 15 % / 6.9 | 5 % / 0.7 | 11 % / 3.4 | 70 % / 75 % |
+| 300 | 0.138 ± 0.014 | 0.148 ± 0.014 | 4 % / 0.4 | 15 % / 6.2 | 5 % / 0.9 | 12 % / 4.2 | 69 % / 78 % |
+
+The mean over horizons (0.109 ± 0.011) equals the cached-prediction result of §7.24, so the
+exam pipeline (raw models → features → boosters + TCN → ensemble) is checked end to end. On
+this open scene the val-fixed 5 FA threshold overshoots (6–7 FA/UE-min); per-site
+calibration holds the budget (3.1–4.2 FA) at 11–13 % recall.
+
 **What the exam can and cannot say.** It measures transfer to an unseen open scene type
 (etoile: a large roundabout). The development results predict a large drop from the canyon
 numbers (test_etoile dev: ensemble ≈ 0.11 onset normalized AP vs 0.39–0.41 on val). A
