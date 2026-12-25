@@ -11,3 +11,4 @@ beam/data/datasets/
 *.hdf5
 mlruns/
 mlflow.db
+experiments/phase2/traces/

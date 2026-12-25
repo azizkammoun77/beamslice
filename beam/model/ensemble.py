@@ -49,10 +49,19 @@ def norm_ap(y, p):
     return float("nan") if prev in (0, 1) else (average_precision_score(y, p) - prev) / (1 - prev)
 
 
-def load_preds(splits, seeds, nets):
+def load_preds(splits, seeds, nets, lgb="reference"):
+    """lgb: "reference" = the exact-target seed-0 refit, shared by all seeds (key lgb_all);
+    "window" / "exact" = lgb_variants.py, LightGBM seed s paired with net seed s (key
+    lgb_window / lgb_exact)."""
     P = {}
-    z = np.load(os.path.join(OUT, "preds", f"lgb_reference{runspec.train_suffix()}_seed0.npz"))
-    P["lgb_all"] = {s: {n: z[f"all_{n}"] for n in splits} for s in seeds}   # one refit, shared
+    if lgb == "reference":
+        z = np.load(os.path.join(OUT, "preds", f"lgb_reference{runspec.train_suffix()}_seed0.npz"))
+        P["lgb_all"] = {s: {n: z[f"all_{n}"] for n in splits} for s in seeds}   # one refit, shared
+    else:
+        P[f"lgb_{lgb}"] = {}
+        for s in seeds:
+            z = np.load(os.path.join(OUT, "preds", f"lgb_{lgb}{runspec.train_suffix()}_seed{s}.npz"))
+            P[f"lgb_{lgb}"][s] = {n: z[n] for n in splits}
     for t in nets:
         P[t] = {}
         for s in seeds:
@@ -93,7 +102,7 @@ def combine(src, members, w, s, splits):
     return {n: sum(wi * src[m][s][n] for wi, m in zip(w, members)) for n in splits}
 
 
-def run(seeds, nets, events=True):
+def run(seeds, nets, events=True, lgb="reference"):
     splits = D.available(SEL) + D.available(D.DEV_TEST_SPLITS)
     assert runspec.FINAL_SPLIT not in splits
     S = {n: D.load_split(n) for n in splits}
@@ -101,17 +110,18 @@ def run(seeds, nets, events=True):
     for n, sp in S.items():
         dn = sp.drop_now() == 0
         T[n] = ([sp.targets(h)["drop"] for h in D.HORIZONS_MS], dn)
-    P = load_preds(splits, seeds, nets)
+    P = load_preds(splits, seeds, nets, lgb)
+    L = list(P)[0]                    # the LightGBM member's key
     src = {"prob": P, "rank": val_cdf(P)}
     T_sel = {n: T[n] for n in SEL}
     res = dict(seeds=seeds, step=STEP, members={}, configs={})
     # single models
-    for m in ["lgb_all", *nets]:
+    for m in [L, *nets]:
         sd = [0] if m == "lgb_all" else seeds
         per = [scores(T, {n: P[m][s][n] for n in splits}) for s in sd]
         res["members"][m] = dict(per_split={n: [x[n] for x in per] for n in splits},
                                  geo=[runspec.combine({n: x[n] for n in SEL}) for x in per])
-    combos = [("lgb_all", nets[0])] + ([("lgb_all", nets[0], nets[1])] if len(nets) > 1 else [])
+    combos = [(L, nets[0])] + ([(L, nets[0], nets[1])] if len(nets) > 1 else [])
     for members in combos:
         for method in ("prob", "rank"):
             best = None
@@ -133,7 +143,7 @@ def run(seeds, nets, events=True):
         import proactive
         Sx = dict(select=D.available(SEL), eval=splits, **{n: (S[n], None) for n in splits})
         preds = {m: {s: {n: (P[m][s][n], None) for n in splits} for s in ([0] if m == "lgb_all" else seeds)}
-                 for m in ["lgb_all", *nets]}
+                 for m in [L, *nets]}
         for name, c in res["configs"].items():
             preds[name] = {s: {n: (combine(src[c["method"]], c["members"], c["weights"], s, [n])[n], None)
                                for n in splits} for s in seeds}
@@ -174,10 +184,11 @@ def main(argv=None):
     ap.add_argument("--no-events", action="store_true")
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--name", default="geo", help="output: OUT/ensemble_<name>.json")
+    ap.add_argument("--lgb", default="reference", choices=["reference", "window", "exact"])
     a = ap.parse_args(argv)
     path = os.path.join(OUT, f"ensemble_{a.name}.json")
     if not a.report:
-        res = run(a.seeds, a.nets, not a.no_events)
+        res = run(a.seeds, a.nets, not a.no_events, a.lgb)
         json.dump(res, open(path, "w"), indent=1)
         print(f"wrote {path}")
     report(path)

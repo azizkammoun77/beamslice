@@ -89,7 +89,8 @@ def ensemble_scores(splits, members=MEMBERS, weights=WEIGHTS, method="rank"):
     """Ensemble score per seed and split: rank = val-CDF ranks (ensemble.val_cdf, a fixed
     lookup table from val), prob = plain probability average."""
     import ensemble as E
-    P = E.load_preds(splits, list(SEEDS), list(members[1:]))
+    lgb = "reference" if members[0] == "lgb_all" else members[0][len("lgb_"):]   # lgb_window ...
+    P = E.load_preds(splits, list(SEEDS), list(members[1:]), lgb)
     R = E.val_cdf(P) if method == "rank" else P
     return {s: {n: E.combine(R, members, weights, s, [n])[n] for n in splits} for s in SEEDS}
 
