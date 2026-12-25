@@ -49,10 +49,12 @@ def norm_ap(y, p):
     return float("nan") if prev in (0, 1) else (average_precision_score(y, p) - prev) / (1 - prev)
 
 
-def load_preds(splits, seeds, nets, lgb="reference"):
+def load_preds(splits, seeds, nets, lgb="reference", suffix=None):
     """lgb: "reference" = the exact-target seed-0 refit, shared by all seeds (key lgb_all);
     "window" / "exact" = lgb_variants.py, LightGBM seed s paired with net seed s (key
-    lgb_window / lgb_exact)."""
+    lgb_window / lgb_exact). suffix: training-data suffix of the LightGBM files (default:
+    runspec's default training data, _gen; _gen40 with train_gen2)."""
+    suffix = runspec.train_suffix() if suffix is None else suffix
     P = {}
     if lgb == "reference":
         z = np.load(os.path.join(OUT, "preds", f"lgb_reference{runspec.train_suffix()}_seed0.npz"))
@@ -60,7 +62,7 @@ def load_preds(splits, seeds, nets, lgb="reference"):
     else:
         P[f"lgb_{lgb}"] = {}
         for s in seeds:
-            z = np.load(os.path.join(OUT, "preds", f"lgb_{lgb}{runspec.train_suffix()}_seed{s}.npz"))
+            z = np.load(os.path.join(OUT, "preds", f"lgb_{lgb}{suffix}_seed{s}.npz"))
             P[f"lgb_{lgb}"][s] = {n: z[n] for n in splits}
     for t in nets:
         P[t] = {}

@@ -18,6 +18,11 @@ DEFAULT_ROOT = os.environ.get("BEAMSLICE_DATA") or os.path.join(
 # model selection = val + val_shift (+ val_gen once generated), test_etoile reported as
 # "seen during development", test_etoile_final evaluated once at the very end
 TRAIN_SPLITS = ["train", "train_gen"]
+# opt-in only (--train-splits ... train_gen2, tag suffix _gen40): 20 more procedural training
+# scenes added 2026-12-25 to retrain the frozen recipe (docs/phase1-model.md §7.28); the
+# default training data, and so every earlier tag, is unchanged
+EXTRA_TRAIN_SPLITS = ["train_gen2"]
+ALL_TRAIN_SPLITS = TRAIN_SPLITS + EXTRA_TRAIN_SPLITS
 SELECT_SPLITS = ["val", "val_gen", "val_shift"]
 DEV_TEST_SPLITS = ["test_seen", "test_cars", "test_etoile"]
 FINAL_SPLIT = "test_etoile_final"
@@ -65,14 +70,24 @@ def available(names, root=None):
 
 
 def train_splits(requested=None):
-    """The training splits used: the requested ones (ablation) or all available."""
-    return available(requested or TRAIN_SPLITS)
+    """The training splits used: the requested ones (all must exist) or all available."""
+    if requested:
+        missing = [n for n in requested if n not in available(requested)]
+        if missing:
+            raise FileNotFoundError(f"requested training splits not in {data_root()}: {missing}")
+        return list(requested)
+    return available(TRAIN_SPLITS)
 
 
 def train_suffix(requested=None):
-    """Run-tag suffix of the training data: _gen (train + train_gen), _canyon (train_gen
-    available but left out: the ablation), '' (before train_gen existed)."""
-    if "train_gen" in train_splits(requested):
+    """Run-tag suffix of the training data: _gen40 (train + train_gen + train_gen2), _gen
+    (train + train_gen), _canyon (train_gen available but left out: the ablation), ''
+    (before train_gen existed)."""
+    used = train_splits(requested)
+    if "train_gen2" in used:
+        assert "train_gen" in used, "train_gen2 only together with train_gen"
+        return "_gen40"
+    if "train_gen" in used:
         return "_gen"
     return "_canyon" if available(["train_gen"]) else ""
 
@@ -100,7 +115,7 @@ def parse(argv=None):
                     help="reduced data: the first N runs of every split, normal early stopping "
                          "(a learning check on CPU; tag suffix _r<N>)")
     ap.add_argument("--tag", default=None)
-    ap.add_argument("--train-splits", nargs="+", default=None, choices=TRAIN_SPLITS,
+    ap.add_argument("--train-splits", nargs="+", default=None, choices=ALL_TRAIN_SPLITS,
                     help="ablation: train on these splits only (default: all available "
                          "of TRAIN_SPLITS); selection and evaluation splits are unchanged")
     ap.add_argument("--target", default="exact", choices=["exact", "window"],
