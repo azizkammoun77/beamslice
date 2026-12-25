@@ -193,3 +193,101 @@ fades, because no transport block is received there):
 
 **Not started:** RL, the quota scheduler, ns3-ai coupling of the predictor. All are moot
 until an action that can use a warning exists.
+
+## 8. Second gNB (2026-12-25, branch wip/phase2-2gnb)
+
+### 8.1 Feasibility: is a second gNB usable while gNB 1 is blocked?
+
+`experiments/phase2/second_gnb.py` re-traces held-out runs with Sionna (test_cars runs 0 and 1,
+the runs replayed in ns-3; same scene, codebook, power, noise and solver as the dataset). The
+mobility is rebuilt from the run seed and checked against the stored positions. gNB 1 is
+re-traced in the same solve as a check: median |ΔSNR| 0.000 dB, p99 0.002 dB vs the stored
+run. Three gNB-2 candidates, all at 10 m on free ground: opposite facade at the same x
+(`opp_x0`, [0, 8, 10]), opposite facade 50 m along the street (`opp_x50`), same facade 60 m
+along (`same_x60`). Sampled every 100 ms.
+
+gNB 1 blocked = the phase-1 drop label (≥ 10 dB under its pre-drop reference R1); gNB 2
+"usable" = its best-beam SNR ≥ R1 − 10 dB (not itself in drop territory relative to gNB 1's
+normal level; in ns-3 trace terms, attenuation ≤ 10 dB).
+
+| gNB 2 | usable while gNB 1 blocked | ≥ R1 − 3 dB | ≥ gNB 1 + 10 dB | URLLC robots usable | joint outage (all UE-steps) | gNB 2 median SNR |
+|---|---|---|---|---|---|---|
+| opp_x0 | **98.7 %** | 78.0 % | 81.9 % | 100.0 % | **0.08 %** | 49.6 dB |
+| opp_x50 | 62.5 % | 44.9 % | 65.6 % | 75.8 % | 2.42 % | 50.8 dB |
+| same_x60 | 52.7 % | 26.8 % | 58.6 % | 65.1 % | 3.06 % | 43.0 dB |
+
+(gNB 1 alone: blocked 6.46 % of UE-steps, median level 46.1 dB.) **A gNB on the opposite
+facade is usable in almost every gNB-1 blockage** and cuts the outage from 6.5 % to 0.08 %:
+a bus that blocks the far-side LOS to gNB 1 is on the near side for gNB 2. Offsetting gNB 2
+along the street or keeping it on the same facade gives much less (53–63 %).
+**Caveat: the gNB-2 positions were compared on the same test_cars runs that ns-3 replays**
+(runs 0 and 1). The choice is therefore not independent of the go/no-go traces; the
+feasibility will be confirmed on another scene (planned: munich, a different straight
+canyon) before any conclusion is generalized.
+
+**A static rule is nearly as good at `opp_x0`.** Outage (serving-link SNR < R1 − 10 dB) with
+no prediction at all, same runs and sampling:
+
+| gNB 2 | gNB 1 only | static: near-side gNB | static: better median SNR | perfect switching |
+|---|---|---|---|---|
+| opp_x0 | 6.46 % | **0.54 %** | 1.28 % | 0.08 % |
+| opp_x50 | 6.46 % | 12.89 % | 11.64 % | 2.42 % |
+| same_x60 | 6.46 % | 20.15 % | 10.56 % | 3.06 % |
+
+At `opp_x0` every far-side robot has a gNB on its own sidewalk with no bus lane in between;
+attaching it there removes 92 % of the outage, leaving prediction ≤ 0.5 pp to win: **too easy
+a geometry to show the value of prediction**. At `opp_x50` no static association beats gNB 1
+alone (6.46 %), while perfect switching reaches 2.42 %: prediction has ~4 pp to win there.
+The go/no-go therefore runs at both: `opp_x50` with the full set of strategies, `opp_x0`
+trimmed (single, static association, oracle switching, always-on duplication).
+
+### 8.2 Two-gNB ns-3 program and assumptions
+
+`sim/beamslice-2gnb/beamslice-2gnb.cc` (the phase-2 program is unchanged):
+- **Two gNBs**, gNB 2 on the opposite side and on its own 100 MHz carrier (28.2 GHz; no
+  inter-gNB interference). Each URLLC robot has a link to each gNB (the gNB-2 radio is a
+  co-located twin node: two NR devices on one ns-3 node break the EPC; the twin's receiver
+  feeds the same per-UE accounting, first copy wins = one DC UE whose two MAC entities merge
+  at the PDCP). eMBB and mMTC stay on gNB 1.
+- **Both links follow the traces**: gNB 1 = `att`, gNB 2 = `g2att` = ref − SNR_gNB2(t) from a
+  full-rate (10 ms) Sionna trace of `opp_x0`, with ref = gNB 1's unblocked level, so one
+  calibration offset per link maps both to the absolute Sionna SNR.
+- **Calibration fix** (§7.1 left errors up to ~20 dB): the traced UEs are static and LOS in
+  ns-3 (`--fixedGeometry`), because the trace already carries the mobility and the blockage;
+  ns-3's own random walk and LOS/NLOS draws were double-counting geometry. One offset per
+  (slot, gNB) from a no-trace calibration run per seed (`calib_offsets2.py`).
+- **Warnings** (gNB 1's link only; gNB 2 is the backup), per URLLC robot every 10 ms:
+  reactive = observed drop (`obs_drop`, what the gNB measures) held 200 ms; oracle = in a
+  drop or an onset within 200 ms; **predictor** = the frozen phase-1 model (0.6 LightGBM-window
+  + 0.4 hybrid TCN, model seed = ns-3 seed − 1) at horizon 200 ms, threshold from the
+  final-exam per-site calibration on test_cars run 2 (not replayed; first 60 s, observed
+  labels, 5 FA/UE-min ÷ frozen bias ratio), alarm held 200 ms, OR the observed drop
+  (`export_trace2.py`).
+- **Strategies** (URLLC only):
+  - `single`: gNB 1 only (the baseline).
+  - `ho`: break-before-make handover to gNB 2 while warned, back afterwards; each switch
+    interrupts for **50 ms** (packets buffered at the sender and released to the new gNB:
+    lossless, but late). Source: baseline L3 handover interruption "typically between
+    50–90 ms" (Ericsson, *5G Advanced handover: triggered mobility*, Wallentin et al.,
+    2024-08-28); Rel-18 L1/L2-triggered mobility "typically between 20–30 ms" (same source).
+  - `dcswitch`: dual connectivity, the UE is connected to both gNBs and only the data path
+    is switched: per-packet routing at gNB 1's PDCP, no radio-side interruption; packets
+    sent via gNB 2 cross the MN–SN user-plane interface with **1 ms** extra delay. Source for
+    the mechanism: TS 37.340 V15.13.0 §3.1 / §4.3.2.1 (a split bearer has RLC bearers in
+    both MCG and SCG, "both MCG and SCG radio resources are involved", PDCP data transferred
+    between MN and SN over the MN–SN user-plane interface) and §4.2.1 (for the split SRB the
+    downlink path selection "depends on network implementation"; the spec defines no UE
+    procedure for the downlink path of a split DRB either). The 1 ms is **our assumption** for
+    the Xn-U forwarding delay (co-sited or fibre-connected gNBs); stage 2 tests 0 and 5 ms.
+  - `dupsel`: DC duplication of URLLC packets over both gNBs only while warned (a false
+    alarm costs PRBs, not an interruption).
+  - `dupall`: always duplicate.
+- **Attribution**: every URLLC packet carries the cause tag of its generation time (0 none,
+  1 = during a switch whose warning episode was true, 2 = false alarm; an episode is true if
+  gNB 1 is in a drop within its warning + hold window, judged in hindsight from the trace).
+  A violated 100 ms window is "caused by a false-alarm switch" if it would not violate without
+  the cause-2 packets, "caused by a true switch" if it would not violate without the cause-1
+  and cause-2 packets.
+- **Resource cost**: PRB-slot equivalents per gNB and slice = TB bits / spectral efficiency of
+  the MCS (the AMC's MCS table) / 168 RE, as a % of the carrier's PRB-slots (66 PRBs at
+  100 MHz, μ = 3). DMRS/control overhead ignored (same for every strategy).
