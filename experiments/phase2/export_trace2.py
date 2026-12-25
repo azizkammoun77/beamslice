@@ -43,7 +43,7 @@ def main():
     ap.add_argument("--pos", default="opp_x0", help="gNB-2 position (second_gnb.POSITIONS)")
     a = ap.parse_args()
     sp = D.load_split("test_cars")
-    assert "test_cars" not in runspec.ALL_TRAIN_SPLITS
+    assert "test_cars" not in runspec.TRAIN_SPLITS + ["train_gen2"]
     T = sp.runs[0]["best_snr"].shape[0]
     z = np.load(os.path.join(RES, f"test_cars_run0_every1_{a.pos}_0-1400.npz"))
     names = list(z["names"])

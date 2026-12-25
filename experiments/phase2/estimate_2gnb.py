@@ -110,7 +110,7 @@ def main():
                 viol = (~D).any(axis=(1, 2)).sum()
                 res[c].append((viol, 100 * np.mean(dup), nsw))
             if thr == a.thr[0] and s == a.seeds[0]:
-                print(f"static association (better median SNR -> gNB 2): {g2.astype(int).tolist()}")
+                print("static association (better median SNR -> gNB 2): STATIC_G2=" + ",".join(map(str, g2.astype(int))))
         print(f"\n{a.pos}, thr {thr:+.0f} dB, detection {a.detect_ms} ms, handover {a.ho_ms} ms; "
               f"violated URLLC windows of {nwin} (mean over predictor seeds {a.seeds}):")
         print("| strategy | trigger | violated windows | % | duplicating % of robot-time | switches |")

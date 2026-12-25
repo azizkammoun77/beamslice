@@ -3,7 +3,9 @@
 # 2 runs in parallel (2 threads). RngRun s pairs with the predictor of model seed s-1.
 #   experiments/phase2/run_2gnb.sh calib  [seeds]   no trace, dupall: SINR of both links
 #   experiments/phase2/run_2gnb.sh verify [seeds]   trace + offsets, dupall: SINR check
-#   experiments/phase2/run_2gnb.sh stage1 [seeds]   main cases
+#   POS=opp_x50 STATIC_G2=0,1,0,0,1,0 experiments/phase2/run_2gnb.sh stage1 [seeds]
+#                                                   main cases (STATIC_G2: per-robot static
+#                                                   association, printed by estimate_2gnb.py)
 #   experiments/phase2/run_2gnb.sh stage2 [seeds]   sensitivity cases (SENS="ho:25 ho:90 dc:0 dc:5")
 set -u
 cd "$(dirname "$0")/../.."
@@ -21,10 +23,17 @@ for s in $SEEDS; do
   case $MODE in
     calib|verify) jobs+=("$s dupall oracle 50 1") ;;
     stage1)
-      jobs+=("$s single oracle 50 1" "$s dupall oracle 50 1")
-      for st in ho dcswitch dupsel; do
-        for tr in reactive oracle predictor; do jobs+=("$s $st $tr 50 1"); done
-      done ;;
+      if [ "$POS" = opp_x0 ]; then        # trimmed: the geometry is too easy (doc §8.1)
+        jobs+=("$s single oracle 50 1" "$s static oracle 50 1" "$s dcswitch oracle 50 1" \
+               "$s ho oracle 50 1" "$s dupall oracle 50 1")
+      else                                # full set, the trace-level estimate's cases first
+        jobs+=("$s static oracle 50 1")
+        for st in dcswitch dupsel; do
+          for tr in reactive oracle predictor; do jobs+=("$s $st $tr 50 1"); done
+        done
+        jobs+=("$s single oracle 50 1" "$s dupall oracle 50 1")
+        for tr in reactive oracle predictor; do jobs+=("$s ho $tr 50 1"); done
+      fi ;;
     stage2)
       for c in ${SENS:-}; do
         kind=${c%%:*}; v=${c##*:}
@@ -44,6 +53,6 @@ printf '%s\n' "${jobs[@]}" | xargs -P 2 -L 1 bash -c '
   args="--traceFile='"$TR"'/test_cars_2gnb_'"$POS"'_seed$((s-1)).csv --traceOffsetMs=2000 --offsetFile='"$CAL"'/offsets_run${s}.csv"
   [ "$mode" = calib ] && args=""
   nice '"$BIN"' --simTime=10000ms --sensorSpanM=100 --RngRun=$s --simTag=$tag --outDir='"$OUT"' \
-    $args --strategy=$st --trigger=$tr --hoMs=$ho --xnMs=$xn --warnMs=200 --holdMs=200 \
+    $args --strategy=$st --staticG2='"${STATIC_G2:-}"' --trigger=$tr --hoMs=$ho --xnMs=$xn --warnMs=200 --holdMs=200 \
     > $log 2>&1
   echo "done $tag seed $s rc $?"'
