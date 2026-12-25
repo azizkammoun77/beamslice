@@ -1463,3 +1463,94 @@ of train_gen, 2 runs per scene, 3 seeds):
 **Freeze.** Final phase-1 model: **per seed s, p = 0.6 · LightGBM-window(s) + 0.4 · hybrid
 TCN(s)** (`tcn --hand abs --target window --tol 2`), s = 0, 1, 2. No further model changes
 before the final exam.
+
+### 7.25 Conformal calibration of the final model
+
+`beam/model/conformal_ens.py`. Split-conformal prediction sets for the frozen ensemble (§7.24),
+α = 0.1, **calibrated on val only**, on its target (a drop onset within (t, t+h]), onset
+subset (not in drop at t); mean over the 3 seeds; % per horizon h = 100 / 200 / 300 ms.
+
+**Class-conditional (Mondrian)**: one quantile per true class, so drops get their own
+coverage guarantee:
+
+| split | coverage, all | coverage, drops | coverage, no-drops | ambiguous {0, 1} | warning {1} |
+|---|---|---|---|---|---|
+| val | 90.0 / 90.0 / 90.0 | 90.1 / 90.1 / 90.0 | 90.0 / 90.0 / 90.0 | 9.1 / 12.4 / 14.4 | 10.7 / 11.2 / 11.8 |
+| val_gen | 77.4 / 77.7 / 77.9 | 87.8 / 86.7 / 84.9 | 77.3 / 77.5 / 77.6 | 12.0 / 17.4 / 19.5 | 23.5 / 23.9 / 24.1 |
+| val_shift | 85.4 / 86.2 / 87.4 | 79.4 / 81.9 / 80.0 | 85.4 / 86.2 / 87.5 | 10.7 / 14.0 / 16.2 | 14.8 / 14.2 / 13.1 |
+| test_seen | 91.0 / 90.9 / 90.9 | 91.0 / 89.9 / 89.0 | 91.0 / 90.9 / 90.9 | 7.7 / 9.8 / 11.7 | 9.7 / 10.2 / 10.6 |
+| test_cars | 91.7 / 91.7 / 91.8 | 88.9 / 89.9 / 91.9 | 91.7 / 91.7 / 91.8 | 8.8 / 11.8 / 13.2 | 8.7 / 9.1 / 9.3 |
+| test_etoile (dev) | 72.8 / 75.0 / 76.9 | 70.0 / 69.8 / 69.5 | 72.9 / 75.2 / 77.5 | 14.6 / 17.8 / 20.1 | 27.8 / 26.0 / 24.2 |
+
+**Marginal** (one quantile for both classes), for reference:
+
+| split | coverage, all | coverage, drops | coverage, no-drops | ambiguous {0, 1} | warning {1} |
+|---|---|---|---|---|---|
+| val | 90.0 / 90.0 / 90.0 | 0.0 / 0.0 / 0.4 | 90.9 / 91.8 / 92.7 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+| val_gen | 77.6 / 78.3 / 78.9 | 0.0 / 0.0 / 0.0 | 78.7 / 80.5 / 82.2 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+| val_shift | 86.2 / 87.8 / 89.5 | 0.0 / 0.0 / 0.0 | 86.6 / 88.7 / 90.8 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+| test_seen | 91.1 / 91.1 / 91.0 | 0.0 / 0.0 / 0.0 | 91.9 / 92.6 / 93.2 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+| test_cars | 91.9 / 92.1 / 92.2 | 0.0 / 0.0 / 0.0 | 92.5 / 93.2 / 93.9 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+| test_etoile (dev) | 72.8 / 74.9 / 76.4 | 0.0 / 0.0 / 0.0 | 74.7 / 78.7 / 82.1 | 0.0 / 0.0 / 0.0 | 0.0 / 0.0 / 0.0 |
+
+- **Marginal sets are useless for a rare event.** With 1–3 % positives, the 90 % quantile is
+  reached by covering the negatives alone: every set is {0} and no drop is ever covered.
+  Only the Mondrian sets are meaningful.
+- **Mondrian coverage holds where the calibration distribution holds:** val 90.0 % for both
+  classes (by construction, up to autocorrelation); test_seen and test_cars 89–92 %.
+- **Under scene shift it under-covers:** val_gen drops 85–88 % / no-drops 77 %; munich
+  drops 79–82 % / no-drops 85–87 %; etoile (dev) 70 % / 73–77 %. The ensemble is more
+  confident than it should be on new scenes, the same drift as the alarm thresholds (§7.21).
+- **For deployment:** conformal quantiles should be recalibrated per site, like the
+  thresholds (first minute of local data, observed drops, val bias correction). Not done
+  here; it is a calibration, not a model change, and can follow the final exam.
+
+### 7.26 Final-exam protocol (ready for approval, not run)
+
+`test_etoile_final` (etoile scene, unseen during development: never loaded so far;
+`data.load_split` refuses it without `final=True`) is evaluated **once**, with everything
+below fixed in advance.
+
+**Model (frozen, §7.24).** Per seed s ∈ {0, 1, 2}: p = 0.6 · LightGBM-window(s) + 0.4 ·
+hybrid TCN(s).
+- LightGBM-window: `models/lgb_window_gen_seed<s>_h<h>.txt`, the 62 stage-1 features, one
+  booster per horizon.
+- Hybrid TCN: `models/stage2_tcn_win2_handabs_gen_geo_seed<s>.pt` + `.config.json`; its
+  hand-feature standardization is stored in the checkpoint.
+- The result of every metric is the mean ± std over the 3 seeds. No retraining, no
+  threshold or weight change after the freeze.
+
+**Frozen calibration** (`final_exam.py freeze`, val only → `beam/model/final_frozen.json`,
+committed before the exam):
+- val-fixed alarm thresholds per seed and horizon for 1 and 5 false alarms/UE-min (exact
+  event metric);
+- the observed / true false-alarm bias ratio on val (for per-site calibration);
+- the Mondrian conformal quantiles (α = 0.1).
+
+**Metrics, per horizon 100 / 200 / 300 ms:**
+1. **Primary:** onset normalized AP of the exact target (in drop at t+h, not in drop at t),
+   the corrected rule's metric. Also its mean over horizons.
+2. The window metric (onset within (t, t+h]).
+3. Event recall and realized false alarms/UE-min at the val-fixed thresholds, at 1 and 5
+   FA/UE-min.
+4. **Per-site calibration** (§7.21): a threshold calibrated on the first 60 s of one etoile
+   run, observed drops only, bias-corrected; tested on the other runs; every run takes a
+   turn.
+5. Mondrian conformal coverage (drops / no-drops) with the val quantiles.
+
+**One command** (after your OK; about 15 min on CPU, 4 threads):
+
+```bash
+BEAMSLICE_THREADS=4 ~/venvs/ns3ml/bin/python beam/model/final_exam.py exam \
+    --split test_etoile_final --approved
+```
+
+It writes `experiments/results/phase1_4/final_exam_test_etoile_final.json` and prints the
+table. A dry run of the same command on `test_etoile` (dev; `--split test_etoile`, no
+`--approved`) checks the pipeline beforehand.
+
+**What the exam can and cannot say.** It measures transfer to an unseen open scene type
+(etoile: a large roundabout). The development results predict a large drop from the canyon
+numbers (test_etoile dev: ensemble ≈ 0.11 onset normalized AP vs 0.39–0.41 on val). A
+result in that range would confirm phase 1 as "canyon-grade, transfer-limited"; a much
+lower one would mean the dev split was optimistic.
