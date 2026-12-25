@@ -1399,3 +1399,67 @@ munich, 5 FA/UE-min
 - the ensemble shares the stage-1 features between its two members: ≈ 2.6 ms per UE as
   measured (≈ 170 ms per 10 ms step for 64 UEs on one thread; 8 UEs: ≈ 25 ms). Real time
   at 10 ms needs incremental features and a few threads, or a 20–50 ms decision period.
+
+### 7.24 Last improvements, decided in advance, then the freeze
+
+A fixed list of four experiments, decided before any of them ran (to limit tries on the
+same selection splits). Rule: keep a change only if its gain on the corrected score exceeds
+the seed spread. Corrected rule; test_etoile reported as dev only.
+
+**1. LightGBM-all on the onset-window target** (`lgb_variants.py targets`; the stage-1
+parameters, 3 seeds; the tolerance band = sample weight 0):
+
+| LightGBM-all, target | val | val_gen | val_shift | corrected | test_etoile (dev) |
+|---|---|---|---|---|---|
+| exact (in drop at t+h) | 0.292 ± 0.000 | 0.087 ± 0.000 | 0.068 ± 0.004 | **0.1201 ± 0.0021** | 0.094 ± 0.002 |
+| window (onset in (t, t+h], tol 2) | 0.387 ± 0.004 | 0.109 ± 0.001 | 0.092 ± 0.003 | **0.1572 ± 0.0026** | 0.114 ± 0.003 |
+
+Kept: **+0.037, about 15 × the seed spread.** The window target helps LightGBM even more
+than it helped the TCN (+0.022), on every split, including munich (0.068 → 0.092) and
+etoile (dev 0.094 → 0.114).
+
+**2. Causal ensembles of LightGBM-window with the best networks** (`ensemble.py --lgb window
+--nets tcn_win2_handabs_gen_geo tcn_win2_gen_geo`; LightGBM seed s paired with network seed
+s; rank = the fixed val-CDF table):
+
+| model | weights | val | val_gen | val_shift | corrected (geometric) | test_etoile (dev) |
+|---|---|---|---|---|---|---|
+| lgb_window | - | 0.387 ± 0.004 | 0.109 ± 0.001 | 0.092 ± 0.003 | **0.1572 ± 0.0026** | 0.114 ± 0.003 |
+| tcn_win2_handabs_gen_geo | - | 0.320 ± 0.012 | 0.114 ± 0.006 | 0.083 ± 0.019 | **0.1438 ± 0.0066** | 0.052 ± 0.010 |
+| tcn_win2_gen_geo | - | 0.310 ± 0.024 | 0.086 ± 0.009 | 0.057 ± 0.004 | **0.1147 ± 0.0040** | 0.040 ± 0.010 |
+| lgb_window+tcn_win2_handabs_gen_geo (prob) | 0.6/0.4 | 0.414 ± 0.006 | 0.146 ± 0.005 | 0.125 ± 0.007 | **0.1961 ± 0.0027** | 0.109 ± 0.011 |
+| lgb_window+tcn_win2_handabs_gen_geo (rank) | 0.7/0.3 | 0.411 ± 0.004 | 0.132 ± 0.004 | 0.112 ± 0.005 | **0.1824 ± 0.0047** | 0.101 ± 0.008 |
+| lgb_window+tcn_win2_handabs_gen_geo+tcn_win2_gen_geo (prob) | 0.6/0.3/0.1 | 0.420 ± 0.003 | 0.148 ± 0.002 | 0.128 ± 0.006 | **0.1994 ± 0.0027** | 0.114 ± 0.008 |
+| lgb_window+tcn_win2_handabs_gen_geo+tcn_win2_gen_geo (rank) | 0.6/0.3/0.1 | 0.409 ± 0.007 | 0.130 ± 0.004 | 0.113 ± 0.006 | **0.1817 ± 0.0039** | 0.099 ± 0.011 |
+
+Kept: **LightGBM-window + hybrid-window, probability average 0.6 / 0.4: 0.1961 ± 0.0027**
+(+0.039 over LightGBM-window). It needs no lookup table. The weight curve is flat at
+0.6–0.7 (0.1961 / 0.1942). Leave-one-split-out picks 0.6 every time and beats both members
+on every held-out split: val 0.414 (0.387, 0.320), val_gen 0.146 (0.109, 0.114), munich
+0.125 (0.092, 0.083). The three-member version (0.1994) adds +0.003, within the spread, for
+twice the network cost: not kept.
+
+**3. Self-supervised pretraining of the best network** (`--pretrain 5`, the epoch count
+fixed before the run; Kaggle, 3 seeds): `tcn --hand abs --target window --tol 2 --pretrain 5`
+**0.1336 ± 0.0048** vs 0.1438 ± 0.0066 without it (val 0.340, val_gen 0.112, munich 0.063 vs
+0.083). Not kept: no gain, and munich is worse.
+
+**4. Scene learning curve** (LightGBM-window, train + the first 5 / 10 / 20 generated scenes
+of train_gen, 2 runs per scene, 3 seeds):
+
+| generated scenes in training (+ 10 canyon runs) | val | val_gen | val_shift | corrected | test_etoile (dev) |
+|---|---|---|---|---|---|
+| 5 (10 runs) | 0.416 ± 0.001 | 0.060 ± 0.001 | 0.084 ± 0.003 | **0.1282 ± 0.0026** | 0.106 ± 0.003 |
+| 10 (20 runs) | 0.409 ± 0.002 | 0.075 ± 0.002 | 0.084 ± 0.001 | **0.1373 ± 0.0010** | 0.106 ± 0.005 |
+| 20 (40 runs) | 0.387 ± 0.004 | 0.109 ± 0.001 | 0.092 ± 0.003 | **0.1572 ± 0.0026** | 0.114 ± 0.003 |
+
+- **Still rising at 20 scenes** (+0.009 from 5 to 10, +0.020 from 10 to 20). The gain is
+  on val_gen (0.060 → 0.075 → 0.109), the generated-scene distribution. Munich moves less
+  (0.084 → 0.092); val dips (0.416 → 0.387) as the canyon share of the training set falls.
+- **Cost of 20 more scenes** (40 runs): ≈ 14.5 min per run on one GPU (phase1-data.md) →
+  ≈ 9.7 GPU-hours, ≈ 5 h of wall time on 2× T4 (one Kaggle version), then a retrain of the
+  final model (≈ 1.5 h GPU + 10 min CPU). Not generated.
+
+**Freeze.** Final phase-1 model: **per seed s, p = 0.6 · LightGBM-window(s) + 0.4 · hybrid
+TCN(s)** (`tcn --hand abs --target window --tol 2`), s = 0, 1, 2. No further model changes
+before the final exam.

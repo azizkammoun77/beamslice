@@ -84,7 +84,8 @@ def load(train_runs=None):
     return train, evals, X, Yx, Yw, Ww, DN
 
 
-def fit(X, Y, W, train, evals, seed, target):
+def fit(X, Y, W, train, evals, seed, target, save=None):
+    """save: path prefix; boosters written as <save>_h<h>.txt (best iteration)."""
     import lightgbm as lgb
     import stage1 as S1
     choices = json.load(open(os.path.join(os.path.dirname(__file__), "stage1_choices.json")))["choices"]
@@ -103,6 +104,8 @@ def fit(X, Y, W, train, evals, seed, target):
                       callbacks=[lgb.early_stopping(S1.PATIENCE, verbose=False)])
         for n in evals:
             out[n][:, j] = b.predict(X[n], num_iteration=b.best_iteration)
+        if save:
+            b.save_model(f"{save}_h{h}.txt", num_iteration=b.best_iteration)
         log(f"  {target} seed {seed} h={h}: {b.best_iteration} it")
     return out
 
@@ -117,19 +120,21 @@ def score(P, Yx, DN, evals):
     return per, runspec.combine({n: per[n] for n in D.available(D.SELECT_SPLITS)})
 
 
-def run_targets():
+def run_targets(targets=("exact", "window")):
     train, evals, X, Yx, Yw, Ww, DN = load()
-    res = {}
-    for target in ("exact", "window"):
+    path = os.path.join(OUT, "lgb_variants_targets.json")
+    res = json.load(open(path)) if os.path.exists(path) else {}
+    for target in targets:
         Y, W = (Yx, None) if target == "exact" else (Yw, Ww)
         res[target] = {}
         for s in SEEDS:
-            P = fit(X, Y, W or {n: {h: None for h in D.HORIZONS_MS} for n in X}, train, evals, s, target)
+            P = fit(X, Y, W or {n: {h: None for h in D.HORIZONS_MS} for n in X}, train, evals, s, target,
+                    save=os.path.join(OUT, "models", f"lgb_{target}_gen_seed{s}"))
             np.savez_compressed(os.path.join(OUT, "preds", f"lgb_{target}_gen_seed{s}.npz"), **P)
             per, geo = score(P, Yx, DN, evals)
             res[target][s] = dict(per_split=per, geo=geo)
             log(f"{target} seed {s}: geo {geo:.4f} " + " ".join(f"{n} {v:.3f}" for n, v in per.items()))
-    json.dump(res, open(os.path.join(OUT, "lgb_variants_targets.json"), "w"), indent=1)
+    json.dump(res, open(path, "w"), indent=1)
 
 
 def run_curve(target):
@@ -156,8 +161,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["targets", "curve"])
     ap.add_argument("--target", default="window", choices=["exact", "window"])
+    ap.add_argument("--only", choices=["exact", "window"], default=None,
+                    help="targets: refit one target only (e.g. to save its boosters)")
     a = ap.parse_args(argv)
-    run_targets() if a.cmd == "targets" else run_curve(a.target)
+    if a.cmd == "targets":
+        run_targets((a.only,) if a.only else ("exact", "window"))
+    else:
+        run_curve(a.target)
 
 
 if __name__ == "__main__":
