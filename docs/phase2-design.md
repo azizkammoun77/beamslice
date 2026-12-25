@@ -95,5 +95,101 @@ seeds for every controller (paired).
 
 - `export_trace.py` (trace CSV), `beamslice-phase2.cc` (trace loss, calibration offsets,
   boost scheduler, policies, DL SINR log).
-- Verification of the coupling, the re-measured static baseline, and the go/no-go results:
-  `docs/phase2-design.md` §7.
+- Verification of the coupling, the re-measured static baseline and the go/no-go results:
+  §7 below.
+
+## 7. Results (2026-12-25)
+
+All runs: 10 s trace window (trace 2–12 s of test_cars run_300 / run_301), seeds 1–3
+(paired), optimized build, per-seed calibration offsets. Raw outputs in
+`experiments/results/phase2/` (calib/, gonogo/).
+
+### 7.1 Does the ns-3 SINR follow the trace?
+
+`calib_offsets.py verify` on the static runs (3 seeds × 12 traced UEs; the ns-3 DL SINR per
+transport block, averaged per 10 ms step, against the trace target ref − att(t)):
+- **Shape:** median correlation **0.94**; 28 of 36 UE-runs at ≥ 0.8. The low ones are UEs
+  with no blockage in the window, where ns-3's own geometry dominates the small trace
+  variation.
+- **Level:** median absolute error **4.9 dB**. Unblocked median 47.5 dB in ns-3 vs 46.7 dB
+  in the trace; blocked median 39.4 vs 38.5 dB.
+- **Deep blockages are reproduced** (e.g. −23 / −27 dB in ns-3 vs −23 / −28 dB in the
+  trace).
+- The offset is a per-run median, so UEs whose ns-3 geometry changes within the window are
+  off by up to ~20 dB.
+
+**The coupling works.** Next step: an online per-UE offset.
+
+### 7.2 Static baseline on these traces (re-measured)
+
+| slice | SLA violation % (mean ± std, 3 seeds) | throughput (Mb/s) | URLLC loss % |
+|---|---|---|---|
+| URLLC | **30.9 ± 1.8** | 4.65 | 3.2 ± 0.3 |
+| eMBB | **14.2 ± 0.5** | 147.0 ± 1.0 | – |
+| mMTC | **0.0 ± 0.0** | 0.24 | – |
+
+- This replaces the phase-0 44.6 % (another channel, random air losses, no blockers) as
+  the phase-2 reference.
+- URLLC windows with no blockage have **no** violations here (the absolute SNR alignment
+  removes phase 0's residual air losses). 71 % of the windows contain a URLLC blockage.
+- eMBB is now stressed by its own blockages (14 % of windows below 20 Mb/s per UE).
+
+### 7.3 Go/no-go with perfect warnings
+
+| controller | URLLC viol. % | eMBB viol. % | eMBB Mb/s | mMTC viol. % | Δ URLLC vs static (paired, pp) |
+|---|---|---|---|---|---|
+| static | 30.9 ± 1.8 | 14.2 ± 0.5 | 147.0 | 0.0 | – |
+| reactive (priority, measured drop state) | 32.3 ± 0.9 | 14.2 | 147.0 | 0.0 | +1.4 ± 1.0 |
+| oracle warnings, priority | 31.6 ± 1.3 | 14.2 | 147.0 | 0.0 | +0.7 ± 1.0 |
+| oracle warnings, MCS −4 | 31.2 ± 1.5 | 14.2 | 147.0 | 0.0 | +0.3 ± 0.5 |
+| oracle warnings, priority + MCS −4 | 31.2 ± 1.7 | 14.2 | 147.0 | 0.0 | +0.3 ± 1.3 |
+| oracle warnings, lowest MCS (backoff 28) | 73.3 ± 0.5 | 14.2 ± 0.5 | 146.8 | 0.0 | +42.4 |
+
+(Warned URLLC UE-steps: 17.7 % for oracle, 18.5 % for reactive.)
+
+**Answer: no-go for scheduler-side actions in a single cell.** Perfect warnings 200 ms ahead,
+acted on with priority and/or a lower MCS, do not reduce URLLC violations (every difference
+within ±1.4 pp, inside the seed spread). eMBB and mMTC are unaffected, so there is no cost,
+and no gain. Forcing the lowest MCS during warnings is much worse (p99 delay 99–175 ms: the
+tiny transport blocks queue up).
+
+### 7.4 Why
+
+Windows classified by the trace's target SNR (`why_gonogo.py`; the logged SINR misses deep
+fades, because no transport block is received there):
+
+| window class (static; identical for every controller) | % of URLLC windows | violation rate | % of URLLC violations |
+|---|---|---|---|
+| deep fade: some URLLC UE below −5 dB (under the lowest MCS) | 23 % | 100 % | **74 %** |
+| shallow blockage (blocked, ≥ −5 dB) | 48 % | 17 % | 26 % |
+| clear (no URLLC blockage) | 29 % | 0 % | 0 % |
+
+- **Three quarters of the URLLC violations happen while a robot's link is below what any
+  MCS can decode.** Sionna's blockages are drops of every beam by 10–60 dB (phase1-model
+  §7.11). No RB share, priority or MCS on the same cell delivers packets there: the
+  warning arrives, but there is nothing to act on in one cell.
+- **The shallow-blockage violations are not resource-limited either.** URLLC needs ≈ 5 Mb/s
+  of a ≈ 290 Mb/s cell and already waits only ~1.8 ms between grants; priority changes
+  nothing. A 4-step MCS backoff does not change their loss, and a full backoff adds delay.
+- This is the same conclusion as phase 1's proactive-beam test (§7.11): **within one cell,
+  a link drop cannot be avoided by acting on that link.**
+
+### 7.5 Alternatives (where warnings can pay off)
+
+1. **A second link: dual connectivity / proactive handover to a second gNB** with a
+   different angle (phase1-model §7.11). A warning 100–300 ms ahead is enough to set up
+   PDCP duplication or switch the URLLC bearer before the drop. Needs a 2-gNB Sionna scene
+   + a 2-gNB ns-3 scenario. This is the main candidate.
+2. **Application-level pre-transmission:** a robot's controller buffers or sends ahead its
+   next commands when warned. This avoids loss only if the traffic is predictable; the
+   phase-0 CBR is not a fair test.
+3. **Re-define the URLLC SLA for the drop:** in these traces, deep blockages (below −5 dB,
+   41 % of the 46 blockages) last 0.5–2.7 s (10th–90th percentile, median 1.5 s). A warning lets
+   the application enter a safe mode (slow down, stop) instead of losing control packets.
+   That is a safety metric, not a network one.
+4. **eMBB protection** (not URLLC): eMBB is also hit (14 % violations). Rate adaptation /
+   buffering ahead of a warned eMBB drop could reduce stalls. Measurable with the current
+   program (eMBB slots are traced).
+
+**Not started:** RL, the quota scheduler, ns3-ai coupling of the predictor. All are moot
+until an action that can use a warning exists.
