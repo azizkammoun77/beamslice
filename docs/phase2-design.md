@@ -4,6 +4,10 @@ Status (2026-12-26): single gNB = no-go (§7); second gNB = go, but prediction a
 reacting (§8.4). No RL. Design + minimal coupling from 2026-12-25. Phase-0 reference: `sim/beamslice-baseline`
 (unchanged). Phase-2 program: `sim/beamslice-phase2/beamslice-phase2.cc`.
 
+**Main finding (kept as such): with dual connectivity, prediction is about equal to reactive
+switching.** One 100 ms window of 96 per seed in ns-3, 0.11 pp in the trace-level estimate; the reasons
+and limits are in §8.4.
+
 ## 1. Goal and question
 
 Phase 1 produced a drop predictor (docs/phase1-model.md §7.25: LightGBM-window + hybrid TCN

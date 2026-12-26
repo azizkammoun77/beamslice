@@ -1,4 +1,9 @@
-# Resume notes (last update 2026-12-26 ~06:20, end of the autonomous night)
+# Resume notes
+
+(2026-12-26 afternoon: both branches are merged into main; the exam is approved; next work is §9 of
+docs/phase2-design.md, trace level only.)
+
+## Earlier notes (last update 2026-12-26 ~06:20, end of the autonomous night)
 
 Nothing is running, locally or on Kaggle. Every planned step is finished; outputs are gitignored
 under `experiments/results/`.
