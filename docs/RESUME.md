@@ -58,11 +58,11 @@ PASS: SNR-drop 6.2 %, LOS-lost 22.8 %), Kaggle dataset `beamslice-phase1` new ve
 `train_gen2.h5` (9 files, never test_etoile_final). The worktree `~/projects/beamslice-gen40`
 (wip/gen40) shares `data/raw/beam` and `experiments/results` with the main checkout by symlinks.
 
-**Running**: Kaggle training notebook `abdelazizkammoun/notebookbf0207fe85` version 4,
+**Finished (COMPLETE at 01:23 local, not yet downloaded)**: Kaggle training notebook `abdelazizkammoun/notebookbf0207fe85` version 4,
 `SPECS = ['tcn --hand abs --target window --tol 2 --train-splits train train_gen train_gen2']`,
 seeds 0–2, REPO_REF wip/gen40, tag `tcn_win2_handabs_gen40_geo` (started 22:18 Kaggle time).
 
-**Next commands** (when `kaggle kernels status` says COMPLETE)
+**Next commands** (the run is complete: start here)
 ```bash
 mkdir -p ~/Downloads/kaggle_v8
 ~/venvs/ns3ml/bin/kaggle kernels output abdelazizkammoun/notebookbf0207fe85 -p ~/Downloads/kaggle_v8
