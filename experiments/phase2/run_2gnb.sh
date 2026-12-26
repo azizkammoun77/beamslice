@@ -7,6 +7,7 @@
 #                                                   main cases (STATIC_G2: per-robot static
 #                                                   association, printed by estimate_2gnb.py)
 #   SPB=ROUND_ROBIN POS=... run_2gnb.sh stage1     same cases, symbols per beam round robin
+#   SUF=nearside CASES="static:oracle" POS=... STATIC_G2=... run_2gnb.sh stage1    a variant
 #   experiments/phase2/run_2gnb.sh stage2 [seeds]   sensitivity cases (SENS="ho:25 ho:90 dc:0 dc:5")
 set -u
 cd "$(dirname "$0")/../.."
@@ -16,6 +17,7 @@ CAL=experiments/results/phase2/2gnb/calib
 POS=${POS:-opp_x0}                    # gNB-2 position of the trace
 OUT=experiments/results/phase2/2gnb/$1
 [ "$1" = stage1 ] || [ "$1" = stage2 ] && OUT=$OUT/$POS
+[ -n "${SUF:-}" ] && OUT=${OUT}_$SUF     # SUF=nearside: variant folder
 [ -n "${SPB:-}" ] && OUT=${OUT}_$SPB     # SPB=ROUND_ROBIN: beam-allocation check (own folder)
 MODE=$1; shift
 SEEDS=${*:-1 2 3}
@@ -45,6 +47,9 @@ for s in $SEEDS; do
       done ;;
   esac
 done
+if [ -n "${CASES:-}" ]; then           # CASES="static:oracle dcswitch:reactive": only these
+  jobs=(); for s in $SEEDS; do for c in $CASES; do jobs+=("$s ${c%%:*} ${c##*:} 50 1"); done; done
+fi
 printf '%s\n' "${jobs[@]}" | xargs -P "${PAR:-2}" -L 1 bash -c '
   s=$0; st=$1; tr=$2; ho=$3; xn=$4; mode='"$MODE"'
   tag=${st}_${tr}_ho${ho}_xn${xn}

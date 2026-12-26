@@ -173,6 +173,14 @@ fades, because no transport block is received there):
   nothing. A 4-step MCS backoff does not change their loss, and a full backoff adds delay.
 - This is the same conclusion as phase 1's proactive-beam test (§7.11): **within one cell,
   a link drop cannot be avoided by acting on that link.**
+- **Correction (2026-12-26, found while analysing §8.3).** The bullet on shallow-blockage
+  violations is wrong for the burst at sim 2.7–3.7 s, which holds most of them. In these windows
+  an *eMBB* user is fully blocked, its queue stays full, and 5G-LENA's default symbol
+  allocation between beams (`LOAD_BASED`: proportional to the beams' queue sizes) gives that
+  beam almost every slot (520 → 790 of 800 used per window); the robots' small queues on
+  other beams get none. That *is* a resource problem, and the `priority` lever could not show
+  it because it only reorders users *within* a beam. The no-go for deep fades (74 % of the
+  violations) is unchanged.
 
 ### 7.5 Alternatives (where warnings can pay off)
 
@@ -234,12 +242,33 @@ no prediction at all, same runs and sampling:
 | opp_x50 | 6.46 % | 12.89 % | 11.64 % | 2.42 % |
 | same_x60 | 6.46 % | 20.15 % | 10.56 % | 3.06 % |
 
-At `opp_x0` every far-side robot has a gNB on its own sidewalk with no bus lane in between;
-attaching it there removes 92 % of the outage, leaving prediction ≤ 0.5 pp to win: **too easy
-a geometry to show the value of prediction**. At `opp_x50` no static association beats gNB 1
-alone (6.46 %), while perfect switching reaches 2.42 %: prediction has ~4 pp to win there.
-The go/no-go therefore runs at both: `opp_x50` with the full set of strategies, `opp_x0`
-trimmed (single, static association, oracle switching, always-on duplication).
+**Correction (2026-12-26): "R1 − 10 dB" is the wrong criterion for URLLC.** The links here
+are at 45–60 dB, so a link 10 dB lower still delivers every packet; URLLC is lost only below
+about −5 dB (§7.4). Share of UE-time with the serving link below −5 dB (same runs, 16 UEs,
+t ≥ 1 s):
+
+| gNB 2 | gNB 1 only | gNB 2 only | static: better median SNR | static: near-side gNB | perfect switching |
+|---|---|---|---|---|---|
+| opp_x0 | 2.34 % | 0.21 % | 0.21 % | **0.00 %** | 0.00 % |
+| opp_x50 | 2.34 % | 0.47 % | 1.22 % | **0.00 %** | 0.00 % |
+| same_x60 | 2.34 % | 6.24 % | 4.72 % | 5.14 % | 0.00 % |
+
+- **With gNB 2 on the opposite facade, attaching each UE to the gNB on its own side of the
+  street loses nothing, at both positions, with no prediction and no switching.** The reason is
+  the scenario: the only moving blockers are buses in the lanes, and the lanes lie between a
+  sidewalk and the gNB *across* the street. All six replayed robots walk on the +y sidewalk,
+  gNB 1 is on the −y side.
+- "Better median SNR" is a worse rule at `opp_x50`: it picks gNB 1 for robots that are closer to
+  it although the bus lane is in between. It also uses the median of the replayed period itself
+  (hindsight).
+- An earlier version of this section said that no static association beats gNB 1 alone at
+  `opp_x50`. That holds only under the relative criterion.
+- Prediction can only matter for URLLC here if the near-side rule is unavailable: gNBs on one
+  side only (`same_x60`: 5.14 % static, 0 % with perfect switching), blockers on the sidewalk,
+  or a near-side gNB without capacity.
+
+The go/no-go runs at both opposite positions: `opp_x50` with the full set of strategies,
+`opp_x0` trimmed (single, static association, oracle switching, always-on duplication).
 
 ### 8.2 Two-gNB ns-3 program and assumptions
 
@@ -250,14 +279,19 @@ trimmed (single, static association, oracle switching, always-on duplication).
   feeds the same per-UE accounting, first copy wins = one DC UE whose two MAC entities merge
   at the PDCP). eMBB and mMTC stay on gNB 1.
 - **Both links follow the traces**: gNB 1 = `att`, gNB 2 = `g2att` = ref − SNR_gNB2(t) from a
-  full-rate (10 ms) Sionna trace of `opp_x0`, with ref = gNB 1's unblocked level, so one
+  full-rate (10 ms) Sionna trace, with ref = gNB 1's unblocked level, so one
   calibration offset per link maps both to the absolute Sionna SNR.
 - **Calibration fix** (§7.1 left errors up to ~20 dB): the traced UEs are static and LOS in
   ns-3 (`--fixedGeometry`), because the trace already carries the mobility and the blockage;
   ns-3's own random walk and LOS/NLOS draws were double-counting geometry. One offset per
-  (slot, gNB) from a no-trace calibration run per seed (`calib_offsets2.py`).
+  (slot, gNB) from a no-trace calibration run per seed (`calib_offsets2.py`). **Check** (3 seeds,
+  trace on, both links active): median |ns-3 SINR − target| per link 1.3 / 2.2 / 1.0 dB for seeds
+  1 / 2 / 3, worst link p95 8.4 dB (run at `opp_x0`; the offsets do not depend on the gNB-2
+  trace). In the window every traced link is either ≥ 18.7 dB or ≤ −18.4 dB, both far from the
+  −5 dB decoding limit, so the remaining error cannot turn a delivered step into a lost one.
 - **Warnings** (gNB 1's link only; gNB 2 is the backup), per URLLC robot every 10 ms:
-  reactive = observed drop (`obs_drop`, what the gNB measures) held 200 ms; oracle = in a
+  reactive = observed drop (`obs_drop`, what the gNB measures) acted on 10 ms later
+  (`--detectMs`, our assumption: one measurement report) and held 200 ms; oracle = in a
   drop or an onset within 200 ms; **predictor** = the frozen phase-1 model (0.6 LightGBM-window
   + 0.4 hybrid TCN, model seed = ns-3 seed − 1) at horizon 200 ms, threshold from the
   final-exam per-site calibration on test_cars run 2 (not replayed; first 60 s, observed
@@ -265,6 +299,8 @@ trimmed (single, static association, oracle switching, always-on duplication).
   (`export_trace2.py`).
 - **Strategies** (URLLC only):
   - `single`: gNB 1 only (the baseline).
+  - `static`: each robot attached to one gNB for the whole run, the one with the better median
+    SNR over the traced period; variant `nearside`: the gNB on the robot's side of the street.
   - `ho`: break-before-make handover to gNB 2 while warned, back afterwards; each switch
     interrupts for **50 ms** (packets buffered at the sender and released to the new gNB:
     lossless, but late). Source: baseline L3 handover interruption "typically between
