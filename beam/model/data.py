@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
 from dataset import snr_drop_blockage, ssb_sweep_view  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
-from runspec import (DEFAULT_ROOT, DEV_TEST_SPLITS, FINAL_SPLIT, SELECT_SPLITS,  # noqa: E402,F401
+from runspec import (ALL_TRAIN_SPLITS, DEFAULT_ROOT, DEV_TEST_SPLITS, FINAL_SPLIT, SELECT_SPLITS,  # noqa: E402,F401
                      TRAIN_SPLITS, available, data_root)
 
 SPLITS = ["train", "val", "test_seen", "test_cars", "test_etoile"]
@@ -150,7 +150,7 @@ def load_split(name, root=None, stride=None, max_runs=None, final=False):
     import h5py
     if name == FINAL_SPLIT and not final:
         raise PermissionError(f"{FINAL_SPLIT} is the one-shot final test: pass final=True")
-    stride = stride or (TRAIN_STRIDE if name in TRAIN_SPLITS else EVAL_STRIDE)
+    stride = stride or (TRAIN_STRIDE if name in ALL_TRAIN_SPLITS else EVAL_STRIDE)
     runs = []
     with h5py.File(os.path.join(root, f"{name}.h5"), "r") as f:
         dt = float(f.attrs["dt_ms"])

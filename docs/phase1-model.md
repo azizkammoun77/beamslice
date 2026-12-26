@@ -1599,3 +1599,44 @@ s: LightGBM on the 62 stage-1 features with the onset-window target, and `tcn --
   network adds recall on val / val_gen and munich robustness for 0.6 ms per UE. If
   simplicity matters more than 0.04, LightGBM-window is the fallback.
 - **Final exam:** protocol §7.26, one command, pending your approval.
+
+### 7.28 40 instead of 20 generated training scenes: not kept (2026-12-26)
+
+Same frozen recipe, no new tuning; only the training data changes: train + train_gen (20
+generated scenes) against train + train_gen + **train_gen2** (20 more: gen_1020–1039, run seeds
+640–679, generated on Kaggle, 40/40 runs PASS; SNR-drop 6.2 %, LOS-lost 22.8 % of UE-steps).
+LightGBM-window retrained locally, the hybrid TCN on Kaggle (3 seeds each). Decision rule,
+committed before the ensemble scores were computed (`compare_gen40.py`): keep the 40-scene
+model only if the mean gain in the corrected score exceeds the larger of the two seed stds.
+
+| model | scenes | val | val_gen | munich (val_shift) | corrected (geometric) | test_seen | test_cars | etoile (dev) |
+|---|---|---|---|---|---|---|---|---|
+| LightGBM-window | 20 | 0.387 | 0.109 | 0.092 | **0.1572 ± 0.0026** | 0.372 | 0.349 | 0.114 |
+| LightGBM-window | 40 | 0.353 | 0.117 | 0.080 | 0.1486 ± 0.0036 | 0.343 | 0.333 | 0.113 |
+| hybrid TCN | 20 | 0.320 | 0.114 | 0.083 | **0.1438 ± 0.0066** | 0.372 | 0.310 | 0.052 |
+| hybrid TCN | 40 | 0.325 | 0.131 | 0.056 | 0.1334 ± 0.0127 | 0.349 | 0.256 | 0.081 |
+| **ensemble 0.6 / 0.4** | **20 (frozen)** | 0.414 | 0.146 | 0.125 | **0.1961 ± 0.0027** | 0.431 | 0.391 | 0.109 |
+| ensemble 0.6 / 0.4 | 40 | 0.402 | 0.159 | 0.100 | 0.1850 ± 0.0179 | 0.411 | 0.353 | 0.128 |
+
+- **Gain −0.011 (per seed −0.034 / +0.013 / −0.013), seed spread 0.018: the 20-scene model
+  stays frozen.** The 20-scene row reproduces the frozen score, so the comparison is like for
+  like.
+- What changes is the mix: more generated scenes help on generated scenes (val_gen +0.013) and
+  hurt on the canyon (val −0.012) and munich (−0.025). With 80 of 90 training runs generated,
+  the canyon runs weigh half as much as before. Both members show the same pattern on
+  val_gen and munich.
+- etoile (dev) goes up (+0.019, seeds overlap). It is reported, **not used**: choosing on it would
+  turn the dev split into a selection split.
+- One of the nine 40-scene boosters (seed 2, h = 100 ms) reached 2000 iterations without early
+  stopping. The recipe was not changed for it.
+- A re-weighting of the sources or more diverse scenes might use the extra data better; that is
+  new tuning and was not tried.
+
+**Final exam: ready, not run.** The model of §7.27 is unchanged, and so are
+`final_frozen.json` and the command of §7.26. All 15 model files are present (9 boosters, 3
+networks, 3 configs; sha256 of their concatenation in that order starts with `db4b72b32f738a7d`).
+test_etoile_final has never been loaded. Command, to run only after approval:
+
+```bash
+BEAMSLICE_THREADS=4 ~/venvs/ns3ml/bin/python beam/model/final_exam.py exam --split test_etoile_final --approved
+```

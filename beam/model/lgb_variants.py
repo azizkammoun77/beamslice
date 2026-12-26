@@ -61,9 +61,10 @@ def window_labels(sp, h, tol=TOL):
     return np.concatenate(ys), np.concatenate(ws)
 
 
-def load(train_runs=None):
-    """Features and targets; train_runs: {split: run positions to keep} (learning curve)."""
-    train = runspec.train_splits()
+def load(train_runs=None, train_splits=None):
+    """Features and targets; train_runs: {split: run positions to keep} (learning curve);
+    train_splits: the training splits (default: runspec's default training data)."""
+    train = runspec.train_splits(train_splits)
     evals = D.available(D.SELECT_SPLITS) + D.available(D.DEV_TEST_SPLITS)
     assert runspec.FINAL_SPLIT not in evals
     X, Yx, Yw, Ww, DN = {}, {}, {}, {}, {}
@@ -120,20 +121,22 @@ def score(P, Yx, DN, evals):
     return per, runspec.combine({n: per[n] for n in D.available(D.SELECT_SPLITS)})
 
 
-def run_targets(targets=("exact", "window")):
-    train, evals, X, Yx, Yw, Ww, DN = load()
+def run_targets(targets=("exact", "window"), train_splits=None):
+    train, evals, X, Yx, Yw, Ww, DN = load(train_splits=train_splits)
+    suffix = runspec.train_suffix(train_splits)      # _gen (frozen data) or _gen40
     path = os.path.join(OUT, "lgb_variants_targets.json")
     res = json.load(open(path)) if os.path.exists(path) else {}
     for target in targets:
         Y, W = (Yx, None) if target == "exact" else (Yw, Ww)
-        res[target] = {}
+        key = target if suffix == "_gen" else f"{target}{suffix}"
+        res[key] = {}
         for s in SEEDS:
             P = fit(X, Y, W or {n: {h: None for h in D.HORIZONS_MS} for n in X}, train, evals, s, target,
-                    save=os.path.join(OUT, "models", f"lgb_{target}_gen_seed{s}"))
-            np.savez_compressed(os.path.join(OUT, "preds", f"lgb_{target}_gen_seed{s}.npz"), **P)
+                    save=os.path.join(OUT, "models", f"lgb_{target}{suffix}_seed{s}"))
+            np.savez_compressed(os.path.join(OUT, "preds", f"lgb_{target}{suffix}_seed{s}.npz"), **P)
             per, geo = score(P, Yx, DN, evals)
-            res[target][s] = dict(per_split=per, geo=geo)
-            log(f"{target} seed {s}: geo {geo:.4f} " + " ".join(f"{n} {v:.3f}" for n, v in per.items()))
+            res[key][s] = dict(per_split=per, geo=geo, train_splits=train)
+            log(f"{key} seed {s}: geo {geo:.4f} " + " ".join(f"{n} {v:.3f}" for n, v in per.items()))
     json.dump(res, open(path, "w"), indent=1)
 
 
@@ -163,9 +166,12 @@ def main(argv=None):
     ap.add_argument("--target", default="window", choices=["exact", "window"])
     ap.add_argument("--only", choices=["exact", "window"], default=None,
                     help="targets: refit one target only (e.g. to save its boosters)")
+    ap.add_argument("--train-splits", nargs="+", default=None, choices=runspec.ALL_TRAIN_SPLITS,
+                    help="targets: training splits (default train + train_gen; with train_gen2 "
+                         "the files end in _gen40)")
     a = ap.parse_args(argv)
     if a.cmd == "targets":
-        run_targets((a.only,) if a.only else ("exact", "window"))
+        run_targets((a.only,) if a.only else ("exact", "window"), a.train_splits)
     else:
         run_curve(a.target)
 

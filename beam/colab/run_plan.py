@@ -72,6 +72,9 @@ def procedural_split(first_scene, n_scenes, first_seed, runs_per_scene):
 # 1000-1019 (train) and 2000-2004 (val) are disjoint, and so are the run seeds
 TRAIN_GEN = procedural_split(1000, 20, 600, 2)    # runs 600-639
 VAL_GEN = procedural_split(2000, 5, 700, 2)       # runs 700-709
+# added 2026-12-25 (docs/phase1-model.md §7.28): 20 more training scenes, same generator and
+# settings, new scene seeds 1020-1039 and run seeds 640-679 (disjoint from every split)
+TRAIN_GEN2 = procedural_split(1020, 20, 640, 2)   # runs 640-679
 
 # (split, scene, seeds). Split by whole run / disjoint seeds, never by time step. scene is
 # a scene name, or a {seed: scene name} dict for splits that mix scenes.
@@ -87,6 +90,7 @@ PLAN = [
     ("test_etoile_final", "etoile",                   list(range(410, 413))),
     ("train_gen",         TRAIN_GEN,                  sorted(TRAIN_GEN)),
     ("val_gen",           VAL_GEN,                    sorted(VAL_GEN)),
+    ("train_gen2",        TRAIN_GEN2,                 sorted(TRAIN_GEN2)),
 ]
 
 

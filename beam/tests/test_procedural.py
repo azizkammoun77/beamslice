@@ -112,7 +112,9 @@ def test_plan_disjoint():
     run_plan.check_disjoint()
     tr = set(run_plan.TRAIN_GEN.values())
     va = set(run_plan.VAL_GEN.values())
+    tr2 = set(run_plan.TRAIN_GEN2.values())
     assert len(tr) == 20 and len(va) == 5 and not tr & va
+    assert len(tr2) == 20 and not tr2 & (tr | va)
     builtin = {sc for _, sc, _ in run_plan.PLAN if isinstance(sc, str)}
     assert not any(P.is_procedural(s) for s in builtin)
 
