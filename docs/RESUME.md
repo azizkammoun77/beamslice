@@ -19,8 +19,7 @@ the slicing-policy draft (only planned if prediction clearly beat reactive), RL.
 **Tables and figures again** (no simulation)
 ```bash
 for d in opp_x50 opp_x50_ROUND_ROBIN opp_x50_nearside opp_x0; do ~/venvs/ns3ml/bin/python \
-    experiments/phase2/aggregate_2gnb.py experiments/results/phase2/2gnb/stage1/$d \
-    --single-dir experiments/results/phase2/2gnb/stage1/opp_x50; done
+    experiments/phase2/aggregate_2gnb.py experiments/results/phase2/2gnb/stage1/$d; done
 ~/venvs/ns3ml/bin/python experiments/phase2/estimate_full.py --pos opp_x50 --detect-ms 10 0 20 50 100 200 \
     --json experiments/results/phase2/2gnb/estimates/detect_opp_x50.json
 ~/venvs/ns3ml/bin/python experiments/phase2/why_reactive.py
