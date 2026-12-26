@@ -7,7 +7,7 @@ frozen 20-scene model = cached 0.6 LightGBM + 0.4 TCN probabilities. Operating p
 equal false-alarm rates are interpolated between neighbouring thresholds (the reported SNR is
 quantized, so a rule cannot hit a rate exactly); same treatment for the model.
 
-  python experiments/phase2/wake_and_warn.py [--quick]   -> results/phase2/backup/{results.json,tables.md}
+  python experiments/phase2/wake_and_warn.py   -> results/phase2/backup/results.{pkl,json}; tables: wake_report.py
 """
 import argparse
 import json
@@ -211,10 +211,6 @@ def grid(runs, key):
     return np.concatenate([[np.inf], q])
 
 
-def add(rows):
-    return {k: sum(r[k] for r in rows) for k in rows[0]}
-
-
 def at_fa(fa, val, target):
     """val at the target false-alarm rate: linear interpolation at the first crossing."""
     i = np.flatnonzero(fa > target)
@@ -225,21 +221,27 @@ def at_fa(fa, val, target):
     return val[i - 1] + w * (val[i] - val[i - 1])
 
 
-def sweep(runs, key, conf, wake, hold, with_a=True):
-    """Per run and threshold: summed counts. -> {name: array [run, thr]}"""
+def _one(args):
+    """One run, one score: {job: [counts per threshold]} (job None = warning statistics)."""
+    x, key, g, jobs, hold = args
+    rr = react(x, hold)
+    out = {None: [], **{n: [] for n, _, _ in jobs}}
+    for th in g:
+        w = alarms(x, key, th, hold)
+        out[None].append({f"b_{k}": v for k, v in warn_stats(x, w).items()})
+        for n, conf, wake in jobs:
+            out[n].append({f"a_{k}": v for k, v in serve(x, w | rr, wake, conf)[0].items()})
+    return out
+
+
+def sweep(runs, key, jobs, hold, pool):
+    """{job: ({count name: array [run, thr]}, thresholds)}; every job also holds the b_ counts."""
     g = grid(runs, key)
-    rows = []
-    for x in runs:
-        rr = react(x, hold)
-        r = []
-        for th in g:
-            w = alarms(x, key, th, hold)
-            c = {f"b_{k}": v for k, v in warn_stats(x, w).items()}
-            if with_a:
-                c.update({f"a_{k}": v for k, v in serve(x, w | rr, wake, conf)[0].items()})
-            r.append(c)
-        rows.append(r)
-    return {k: np.array([[c[k] for c in r] for r in rows], float) for k in rows[0][0]}, g
+    slim = [dict(low=x["low"], obs=x["obs"], ok2=x.get("ok2"), score={key: x["score"][key]}) for x in runs]
+    R = pool.map(_one, [(x, key, g, jobs, hold) for x in slim])
+    arr = lambda n: {k: np.array([[c[k] for c in r[n]] for r in R], float) for k in R[0][n][0]}  # noqa: E731
+    base = arr(None)
+    return {n: ({**base, **(arr(n) if n is not None else {})}, g) for n in [None] + [j[0] for j in jobs]}
 
 
 def point(C, idx, target):
@@ -259,6 +261,8 @@ def main():
     ap.add_argument("--name", default="results")
     a = ap.parse_args()
     hold = a.hold_ms // DT
+    from multiprocessing import Pool
+    pool = Pool(2)
     data = {s: load(s) for s in a.splits}
     val = load("val", trace=False)
     res = dict(hold_ms=a.hold_ms, conf=CONF, scenes={s: len(v) for s, v in data.items()})
@@ -268,7 +272,7 @@ def main():
         for k in rules_names(val):
             tot = ev = 0
             for runs in (val, data["val_gen"], data["val_shift"]):
-                C, _ = sweep(runs, k, CONF["A1"], 68, hold, with_a=False)
+                C, _ = sweep(runs, k, [], hold, pool)[None]
                 p = point(C, np.arange(len(runs)), PRIMARY)
                 tot += p["b_w70"]; ev += p["b_ev"]
             sel[k] = tot / ev
@@ -278,11 +282,13 @@ def main():
     print("rule selection:", res.get("rule_selection"), "->", a.rule, flush=True)
     # ---- operating curves
     jobs = [(c, CONF[c], CONF[c]["wake"]) for c in a.confs] + [(f"w{w}", CONF["A1"], w) for w in a.wakes]
-    store = {}
-    for name, conf, wake in jobs:
-        h = conf["h"] if name in CONF else (1 if wake <= 200 else 2)
-        cell = {}
-        for s, runs in data.items():
+    hz = {n: conf["h"] if n in CONF else (1 if wake <= 200 else 2) for n, conf, wake in jobs}
+    store = {n: {} for n, _, _ in jobs}
+    for s, runs in data.items():
+        sw_rule = sweep(runs, a.rule, jobs, hold, pool)
+        sw = {(h, k): sweep(runs, f"model h{h} s{k}", [j for j in jobs if hz[j[0]] == h], hold, pool)
+              for h in sorted(set(hz.values())) for k in SEEDS}
+        for name, conf, wake in jobs:
             fixed = {}
             for st, fn in (("always on", lambda x: serve(x, react(x, hold), 0, conf, always=True)),
                            ("reactive", lambda x: serve(x, react(x, hold), wake, conf)),
@@ -291,11 +297,19 @@ def main():
                 rr = [fn(x) for x in runs]
                 fixed[st] = dict(C={k: np.array([r[0][k] for r in rr], float) for k in rr[0][0]},
                                  durs=[r[1] for r in rr])
-            sw = {"rule": [sweep(runs, a.rule, conf, wake, hold)]}
-            sw["model"] = [sweep(runs, f"model h{h} s{k}", conf, wake, hold) for k in SEEDS]
-            cell[s] = dict(fixed=fixed, sweep=sw)
-        store[name] = cell
-        print("done", name, flush=True)
+            store[name][s] = dict(fixed=fixed, sweep=dict(rule=[sw_rule[name]],
+                                                          model=[sw[hz[name], k][name] for k in SEEDS]))
+        print("done", s, flush=True)
+    # ---- secondary: thresholds fixed on val (canyon) at the primary rate, realized elsewhere
+    res["val_fixed"] = {}
+    for m, key in [("rule", a.rule)] + [(f"model s{k}", f"model h1 s{k}") for k in SEEDS]:
+        C, g = sweep(val, key, [], hold, pool)[None]
+        fa = C["b_fa"].sum(0) / C["b_min"].sum(0)
+        th = g[max(0, int(np.argmax(fa > PRIMARY)) - 1)] if (fa > PRIMARY).any() else g[-1]
+        for s, runs in data.items():
+            ws = [warn_stats(x, alarms(x, key, th, hold)) for x in runs]
+            t = {k: sum(q[k] for q in ws) for k in ws[0]}
+            res["val_fixed"].setdefault(s, {})[m] = dict(fa=t["fa"] / t["min"], w100=t["w100"], ev=t["ev"])
     import pickle
     pickle.dump(dict(store=store, res=res, hold=hold), open(os.path.join(BK, f"{a.name}.pkl"), "wb"))
     json.dump(res, open(os.path.join(BK, f"{a.name}.json"), "w"), indent=1, default=float)
