@@ -31,7 +31,8 @@ plt.rcParams.update({"font.size": 9.5, "text.color": INK, "axes.labelcolor": INK
                      "axes.spines.right": False, "axes.titlelocation": "left", "axes.titlesize": 10.5,
                      "figure.dpi": 160, "savefig.bbox": "tight", "savefig.facecolor": "white"})
 
-ROWS = [("single", "oracle", "gNB 1 only"), ("static", "oracle", "Static association"), None,
+ROWS = [("single", "oracle", "gNB 1 only"), ("static", "oracle", "Static, better median SNR"),
+        ("nearside", "oracle", "Static, near-side gNB"), None,
         ("ho", "reactive", "Handover, reactive"), ("ho", "oracle", "Handover, oracle"),
         ("ho", "predictor", "Handover, predictor"), None,
         ("dcswitch", "reactive", "DC switching, reactive"), ("dcswitch", "oracle", "DC switching, oracle"),
@@ -46,9 +47,12 @@ def stage1():
     panels = [("opp_x50", "Default beam allocation (by queue size)"),
               ("opp_x50_ROUND_ROBIN", "Round-robin beam allocation")]
     panels = [p for p in panels if os.path.exists(os.path.join(RES, "stage1", p[0], "summary.json"))]
-    fig, axs = plt.subplots(1, len(panels), figsize=(4.6 * len(panels) + 1.2, 4.6), sharey=True, sharex=True, squeeze=False)
+    fig, axs = plt.subplots(1, len(panels), figsize=(4.4 * len(panels) + 1.4, 4.8), sharey=True, sharex=True, squeeze=False)
     for ax, (d, title) in zip(axs[0], panels):
         S = json.load(open(os.path.join(RES, "stage1", d, "summary.json")))
+        near = os.path.join(RES, "stage1", d + "_nearside", "summary.json")
+        if os.path.exists(near):
+            S["nearside_oracle_ho50_xn1"] = json.load(open(near))["static_oracle_ho50_xn1"]
         y, ticks = 0.0, []
         for r in ROWS:
             if r is None:
@@ -59,10 +63,12 @@ def stage1():
             ticks.append((y, lab))
             if key in S:
                 v = [x["URLLC_viol"] for x in S[key].values()]
-                c = COL["-"] if st in ("single", "static", "dupall") else COL[tr]
+                c = COL["-"] if st in ("single", "static", "nearside", "dupall") else COL[tr]
                 ax.barh(y, np.mean(v), height=0.62, color=c, alpha=0.92, zorder=2)
                 ax.scatter(v, [y] * len(v), s=22, color="white", edgecolor=INK, linewidth=0.9, zorder=3, clip_on=False)
                 ax.text(40, y, f"{np.mean(v):.1f}", va="center", ha="right", fontsize=9, color=INK)
+            else:
+                ax.text(40, y, "not run", va="center", ha="right", fontsize=8.5, color=INK2)
             y += 1
         ax.set_yticks([t[0] for t in ticks], [t[1] for t in ticks])
         ax.tick_params(axis="y", length=0)
@@ -74,7 +80,7 @@ def stage1():
         ax.set_xticks(range(0, 36, 5))
         ax.text(40, -0.85, "mean", ha="right", va="center", fontsize=8.5, color=INK2)
     axs[0][0].invert_yaxis()
-    fig.text(0.01, -0.03, "Bars: mean of 3 seeds; dots: each seed. gNB 2 at 50 m along the street, 10 s window.",
+    fig.text(0.01, -0.03, "ns-3, bars: mean of 3 seeds, dots: each seed. gNB 2 on the opposite facade, 50 m along the street; 10 s window; planned SLA metric (not edge-corrected).",
              fontsize=8.5, color=INK2)
     fig.tight_layout()
     fig.savefig(os.path.join(OUT, "phase2_2gnb_stage1.png"))

@@ -51,7 +51,17 @@ def saturated(path):
     u = d[(d.slice == "URLLC") & (d.had_traffic == 1)].set_index("window_start_s")
     e = d[d.slice == "eMBB"].set_index("window_start_s").reindex(u.index)
     sat, v = (e.slots_used > SAT_SLOTS).values, (u.sla_violation == 1).values
-    return dict(viol_sat=100 * np.mean(v & sat), viol_clear=100 * np.mean(v & ~sat), sat_pct=100 * np.mean(sat))
+    # Window-edge artefact of the metric: packets in flight at the edge count as lost although
+    # they arrive (in time) in the next window. Edge-corrected: a window violated by loss only is
+    # dropped if its deficit is fully received within the next two windows, all with p99 <= 5 ms.
+    rx, p99 = u.throughput_mbps.values / 0.016, u.p99_delay_ms.values        # 200 B per 100 ms
+    ve = v.copy()
+    for i in np.flatnonzero(v):
+        nxt = slice(i + 1, i + 3)
+        deficit, back = 300 - rx[i], (rx[nxt] - 300).sum()                   # 6 UEs x 50 packets
+        if p99[i] <= 5 and len(rx[nxt]) and (p99[nxt] <= 5).all() and round(back) >= round(deficit):
+            ve[i] = False
+    return dict(viol_edge=100 * np.mean(ve), viol_edge_clear=100 * np.mean(ve & ~sat), viol_sat=100 * np.mean(v & sat), viol_clear=100 * np.mean(v & ~sat), sat_pct=100 * np.mean(sat))
 
 
 def main():
@@ -82,10 +92,10 @@ def main():
         v = np.array(v, float)
         return f"{np.nanmean(v):.1f} ± {np.nanstd(v):.1f}" if len(v) > 1 else f"{v[0]:.1f}"
 
-    print("| strategy | trigger | seeds | URLLC viol. % | of which eMBB saturates gNB 1 | other windows | Δ vs single (pp) | by false-alarm switch % | "
+    print("| strategy | trigger | seeds | URLLC viol. % | edge-corrected | of which eMBB saturates gNB 1 | other windows | Δ vs single (pp) | by false-alarm switch % | "
           "by true switch % | switches /UE-min (false share) | warned % | eMBB viol. % | mMTC viol. % | "
           "PRB gNB 1 URLLC % | PRB gNB 2 URLLC % |")
-    print("|" + "---|" * 15)
+    print("|" + "---|" * 16)
     out = {}
     for tag in sorted(runs, key=key):
         R = runs[tag]
@@ -99,7 +109,7 @@ def main():
         sw_t, sw_f = np.array(g("switches_true")), np.array(g("switches_false"))
         fshare = np.where(sw_t + sw_f > 0, sw_f / np.maximum(sw_t + sw_f, 1), np.nan)
         diff = [R[s]["URLLC_viol"] - single[s] for s in seeds if s in single]
-        print(f"| {st} | {trig} | {len(seeds)} | {ms(g('URLLC_viol'))} | {ms(g('viol_sat'))} | {ms(g('viol_clear'))} | {ms(diff) if diff else '–'} | "
+        print(f"| {st} | {trig} | {len(seeds)} | {ms(g('URLLC_viol'))} | {ms(g('viol_edge'))} | {ms(g('viol_sat'))} | {ms(g('viol_clear'))} | {ms(diff) if diff else '–'} | "
               f"{ms(fa)} | {ms(tru)} | {np.nanmean(g('per_UE_min')):.1f}{f' ({np.nanmean(fshare) * 100:.0f} %)' if np.isfinite(fshare).any() else ''} | "
               f"{ms(g('warned_pct'))} | {ms(g('eMBB_viol'))} | {ms(g('mMTC_viol'))} | "
               f"{ms(g('prb1_urllc'))} | {ms(g('prb2_urllc'))} |")

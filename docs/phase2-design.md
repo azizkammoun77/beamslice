@@ -1,6 +1,7 @@
 # Phase 2 design: Sionna SNR traces → ns-3 3-slice scenario → warning-driven slicing
 
-Status: design + minimal coupling (2026-12-25). Phase-0 reference: `sim/beamslice-baseline`
+Status (2026-12-26): single gNB = no-go (§7); second gNB = go, but prediction adds ≈ 0.1 pp over
+reacting (§8.4). No RL. Design + minimal coupling from 2026-12-25. Phase-0 reference: `sim/beamslice-baseline`
 (unchanged). Phase-2 program: `sim/beamslice-phase2/beamslice-phase2.cc`.
 
 ## 1. Goal and question
@@ -345,12 +346,13 @@ The go/no-go runs at both opposite positions: `opp_x50` with the full set of str
 **Oracle vs reactive: 0.11 pp.** (The oracle's remaining 0.07 % is one labelling artefact: a
 0.6 s stretch where the drop label ends while the link is still down.)
 
-**ns-3 stage 1, `opp_x50`** (10 s window, 6 robots, 3 seeds, mean ± std; 36 runs):
+**ns-3 stage 1, `opp_x50`** (10 s window, 6 robots, 3 seeds, mean ± std; 36 planned runs + 3 near-side runs):
 
 | strategy | trigger | URLLC viol. % | … while eMBB saturates gNB 1 | … other windows | caused by switches % (true / false alarm) | switches /UE-min | URLLC PRB % gNB 1 / gNB 2 |
 |---|---|---|---|---|---|---|---|
 | gNB 1 only | – | 29.9 ± 4.2 | 8.7 | 21.2 ± 0.5 | – | – | 1.9 / 0 |
 | static (median SNR) | – | 4.9 ± 5.5 | 4.5 | 0.3 ± 0.5 | – | – | 0.6 / 0.6 |
+| **static (near-side gNB)**, added | – | **0.0 ± 0.0** | 0 | 0 | – | – | 0 / 1.3 |
 | handover 50 ms | reactive | 19.8 ± 4.4 | 5.9 | 13.9 ± 0.5 | 10.8 / 2.1 | 11.3 | 0.9 / 0.3 |
 | | oracle | 18.8 ± 3.1 | 7.3 | 11.5 ± 0.0 | 12.2 / 0 | 12.4 | 0.9 / 0.3 |
 | | predictor | 28.8 ± 1.8 | 8.3 | 20.5 ± 1.0 | 15.3 / 6.9 | 21.3 | 0.9 / 0.3 |
@@ -379,17 +381,110 @@ so moving it changes nothing for the others. Warned share of URLLC UE-time: reac
 Same numbers as `opp_x50` wherever the strategy is shared, except static: gNB 2 is never the
 weak link in this window.
 
-**Reading the table.**
-- **The remaining 5–9 % is not blockage of the robots.** At sim 2.6–3.9 s eMBB user 0 is fully
-  blocked, its queue fills, and the default load-based beam allocation gives its beam almost
-  all slots of gNB 1 (§7.4, correction). One or more robots with a perfect link (≥ 27 dB) then
-  wait ~100 ms. Which robots starve depends on the seed, hence the large ± values. No warning
-  about a robot's own link can help; a path that avoids gNB 1 does.
-- **Outside those windows** reactive DC switching loses exactly one window of 96 more than oracle
-  and predictor, in every seed: the one abrupt fade in the window (sim 0.37 s).
-- **Handover does not pay**: each switch is itself a violation. The predictor's false alarms cost
-  6.9 pp, and with twice the switches it ends level with a single gNB (28.8 vs 29.9 %).
-- With DC, false alarms cost nothing measurable: 37 % of the predictor's switches are false and
-  no violation is attributed to them.
+**Check with another beam allocation (36 runs).** The remaining 5–9 % is not blockage of the
+robots. At sim 2.6–3.9 s eMBB user 0 is fully blocked, its queue fills, and 5G-LENA's default
+load-based allocation gives its beam almost all slots of gNB 1 (§7.4, correction). One or more
+robots with a good link (≥ 27 dB) then wait ~100 ms; which ones depends on the seed, hence the
+large ± values. No warning about a robot's own link can help there. The same `opp_x50` cases
+with `--symPerBeam=ROUND_ROBIN` (5G-LENA option; everything else equal, eMBB throughput
+unchanged at 146.4 Mb/s):
+
+| strategy | reactive | oracle | predictor |
+|---|---|---|---|
+| handover 50 ms | 15.3 ± 1.0 (14.9) | 14.9 ± 1.0 (13.5) | 25.7 ± 1.0 (24.3) |
+| DC switching | 2.1 ± 1.5 (**1.4 ± 0.5**) | 1.7 ± 1.3 (**0.3 ± 0.5**) | 1.7 ± 1.3 (**0.3 ± 0.5**) |
+| DC selective duplication | 3.1 ± 1.5 (**1.0 ± 0.0**) | 2.8 ± 1.3 (**0.3 ± 0.5**) | 2.4 ± 1.8 (**0.0 ± 0.0**) |
+
+gNB 1 only 23.6 ± 1.8 (23.3); static median SNR 1.4 ± 1.0 (0.3); always-on duplication 0.0.
+eMBB 14.6 % and mMTC 0.0 % violated, as before.
+
+In brackets: **edge-corrected**. The per-window SLA metric (from phase 0) counts packets in flight at
+the window edge as lost: 2–4 of 300 packets "lost" in one window and received in the next, while
+the run-wide loss of the static and DC runs is ≤ 0.003 %. A window violated by loss only is dropped if its whole deficit
+arrives within the next two windows with every p99 ≤ 5 ms (`aggregate_2gnb.py`). With the default
+allocation this changes no value by more than 0.4 pp.
+
+**Reading the tables.**
+- **Oracle vs reactive: one window of 96, in every seed** (DC switching, round robin,
+  edge-corrected: reactive 1 / 2 / 1, oracle 0 / 1 / 0, predictor 0 / 1 / 0). It is the one abrupt
+  fade of the window, at sim 0.37 s. In the planned setup the difference is −0.7 ± 1.3 pp, lost in
+  the seed spread.
+- **The near-side rule needs no warning**: 0 violations, 1.3 % of gNB 2's PRBs and nothing on
+  gNB 1. Part of this is that gNB 2 carries no eMBB. Always-on duplication also reaches 0, using
+  1.9 % of gNB 1 and 1.3 % of gNB 2.
+- **Handover does not pay**: each switch is itself a violation (10.8–15.3 pp from true alarms).
+  The predictor's false alarms cost another 6.9 pp, and with twice the switches it ends level with a
+  single gNB.
+- With DC, false alarms cost nothing measurable: 37 % of the predictor's switches are false, and no
+  violation is attributed to them. Duplicating only while warned costs 0.2–0.3 % of gNB 2 instead of
+  1.3 %, but all of these are small: URLLC is ≈ 1–2 % of a carrier.
+- Selective duplication is not better than switching: gNB 2 was never blocked in the window, so
+  the second copy never helped.
 
 ![ns-3 URLLC violations per strategy](figures/phase2_2gnb_stage1.png)
+
+### 8.4 Conclusion: go for the second gNB, no-go for prediction in this scenario
+
+**A second gNB removes the URLLC blockage problem that one gNB cannot solve. Predicting the
+blockage adds almost nothing on top of reacting to it, and a static near-side association
+needs neither.** This is a negative result for the AI part in this scenario; the scenario was not
+changed to turn it around.
+
+**Why prediction ≈ reactive** (`why_reactive.py`, `estimate_full.py`):
+1. **Reacting late costs very little.** Most outages are cliffs: 11 of 17 separate ones come with no
+   earlier drop, and the link falls 70–115 dB within one 10 ms step. But they then last hundreds of
+   ms to seconds, while a DC path switch acts ~10 ms after the drop. Reactive loses one 10 ms step
+   per abrupt outage and saves the rest; prediction can only save that one step.
+2. **Such outages are rare**: 11 in 16 UE-minutes. One or two 100 ms windows each make 12 lost
+   windows of 9440, i.e. 0.13 % of the UE-windows. That is the ceiling for any predictor here,
+   however good.
+3. **The real predictor already takes most of it.** It warns before 8 of the 11 abrupt outages in
+   every seed (median lead ≈ 195 ms). Leaving out the labelling artefact, the lost windows are 12
+   for reactive, 1–3 for the predictor (3 seeds) and 0 for the oracle: about 6× fewer losses, but
+   0.11 pp in absolute terms. ns-3 agrees: one window of 96 per seed. A better model could win at
+   most another 0.02 pp.
+4. **Its false alarms are free with DC and expensive with handover**, so the one mechanism where an
+   early switch could matter (handover) is the one it cannot afford (+9 pp vs reactive).
+
+![one blockage](figures/phase2_2gnb_fade.png)
+
+**What decides the value of prediction is the reaction delay**, our assumption of 10 ms from the
+measured drop to the switched path. Same estimate with slower reactions, DC switching:
+
+| reaction delay | reactive | real predictor (falls back to the same reaction) | oracle |
+|---|---|---|---|
+| 10 ms (used above) | 0.18 % | 0.07 % | 0.07 % |
+| 50 ms | 0.20 % | 0.08 % | 0.07 % |
+| 100 ms | 0.32 % | 0.10 % | 0.07 % |
+| 200 ms | 0.44 % | 0.12 % | 0.07 % |
+
+![violations vs reaction delay](figures/phase2_2gnb_delay.png)
+
+Even at 200 ms the gain (0.3 pp) is small next to what the second gNB itself brings (2.4 pp).
+
+**At most three realistic cases where prediction should matter more** (proposals, nothing run):
+1. **The application must be told before the link is lost.** With one gNB, or where gNB 2 is
+   blocked too, a robot can only be protected by slowing down or receiving its next commands early.
+   After the loss nothing can be sent to it, so a reactive rule fails by construction. Measured
+   here: a warning ≥ 100 ms before the loss exists for 61 % of outages with the predictor, 24 %
+   without. Metric: outages entered in safe mode against unnecessary slow-downs.
+2. **Slow path switching.** If the second leg must first be added, or the drop is only reported
+   after layer-3 filtering and a time-to-trigger, the reaction takes 100 ms or more. Needs a
+   sourced delay before any run; the table above gives the expected size (0.2–0.3 pp).
+3. **A loaded gNB 2, or no near-side gNB.** gNB 2 is empty here, so a late switch finds free
+   PRBs. If it carried its own eMBB, or both gNBs were on the same facade (`same_x60`: static
+   loses ≥ 4.7 % of UE-time), RBs would have to be reserved in time. At 5 Mb/s of URLLC the stakes
+   are ≈ 1 % of a carrier, so this needs many more robots to matter.
+
+**Limits.**
+- One scene, one 10 s ns-3 window with one robot in deep blockage and a single abrupt outage; the
+  17 outages come from two 60 s runs. The seeds change ns-3's channel, scheduling and the
+  predictor, not the trace.
+- The gNB-2 positions were compared on the same test_cars runs that are replayed. The conclusion
+  is negative for prediction, so it was not extended to munich; "a second gNB on the opposite
+  facade is enough" must be checked there before it is generalized.
+- 10 ms detection and 1 ms between the gNBs are assumptions, not sourced values.
+- Stage 2 was not run in ns-3: 25 or 90 ms handover interruptions both exceed the 5 ms budget, so
+  handover stays unusable, and 0 ms instead of 1 ms on the inter-gNB link leaves DC as it is. A
+  5 ms link would by itself use up the whole delay budget and rule out DC switching for every
+  trigger alike. None of these changes oracle vs reactive.
