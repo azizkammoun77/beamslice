@@ -1201,6 +1201,11 @@ main(int argc, char* argv[])
                  "and blockage)", fixedGeometry);
     cmd.AddValue("gnb2Frequency", "gNB 2 carrier centre frequency [Hz]", gnb2Frequency);
     cmd.AddValue("sinrLog", "Write the DL SINR log", sinrLog);
+    // LOAD_BASED (5G-LENA default) splits a slot's symbols between beams by queue size: a
+    // blocked eMBB user with a full queue takes the slots and starves the robots' beams.
+    std::string symPerBeam = "LOAD_BASED";
+    cmd.AddValue("symPerBeam", "Symbols per beam: LOAD_BASED | ROUND_ROBIN | PROPORTIONAL_FAIR",
+                 symPerBeam);
     cmd.Parse(argc, argv);
     lever = "none"; // no scheduler boost in the two-gNB program
     mcsBackoff = 0;
@@ -1397,6 +1402,7 @@ main(int argc, char* argv[])
 
     // Scheduler: OFDMA Proportional Fair, as asked (no slice quotas yet).
     nrHelper->SetSchedulerTypeId(BoostPfScheduler::GetTypeId());
+    nrHelper->SetSchedulerAttribute("SymPerBeamType", StringValue(symPerBeam));
     BoostPfScheduler::s_priority = (lever == "priority" || lever == "both");
     BoostPfScheduler::s_mcsBackoff =
         static_cast<uint8_t>((lever == "mcs" || lever == "both") ? mcsBackoff : 0);
