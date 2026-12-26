@@ -1640,3 +1640,23 @@ test_etoile_final has never been loaded. Command, to run only after approval:
 ```bash
 BEAMSLICE_THREADS=4 ~/venvs/ns3ml/bin/python beam/model/final_exam.py exam --split test_etoile_final --approved
 ```
+
+### 7.29 Final exam: test_etoile_final, run once (2026-12-26)
+
+Approved by the user, run once from main 99715a3 with the frozen 20-scene model of §7.27 and the
+protocol of §7.26 (just before, the same code reproduced the etoile dev dry run exactly).
+**Nothing was changed afterwards, and nothing will be tuned on this result.**
+
+**Onset normalized AP, mean over horizons: 0.1220 ± 0.0103** (3 seeds). Mean ± std over seeds:
+
+| h ms | onset norm AP | window norm AP | val-fixed @1: recall / FA per UE-min | val-fixed @5 | site-calibrated @1 | site-calibrated @5 | Mondrian coverage drops / no-drops |
+|---|---|---|---|---|---|---|---|
+| 100 | 0.090 ± 0.002 | 0.098 ± 0.004 | 7 % / 0.7 | 21 % / 6.3 | 8 % / 1.1 | 14 % / 3.4 | 73 % / 76 % |
+| 200 | 0.134 ± 0.015 | 0.143 ± 0.012 | 5 % / 1.0 | 17 % / 5.4 | 5 % / 0.9 | 12 % / 3.9 | 73 % / 78 % |
+| 300 | 0.142 ± 0.015 | 0.150 ± 0.011 | 3 % / 0.9 | 13 % / 5.2 | 3 % / 1.0 | 12 % / 4.1 | 73 % / 80 % |
+
+- In line with etoile dev (0.109 ± 0.011) and munich (0.125): no sign that the dev split was overfitted.
+- **Well below the canyon** (val 0.414): the model carries over only weakly to a scene of another kind.
+  It finds 3–8 % of the drops at 1 false alarm per UE-minute and 12–21 % at 5.
+- Per-site calibration keeps the false alarms within budget (0.9–1.1 at 1, 3.4–4.1 at 5).
+- The conformal sets cover 73 % of the drops instead of the nominal 90 %: they need recalibration on a new site.
