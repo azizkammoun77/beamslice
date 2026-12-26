@@ -40,6 +40,20 @@ def parse(path):
     return r
 
 
+SAT_SLOTS = 700   # of 800 slots per window: eMBB (a blocked user's full queue) takes the cell
+
+
+def saturated(path):
+    """URLLC violations (% of all windows) inside / outside the windows where eMBB grants fill
+    gNB 1's slots (docs/phase2-design.md §8.3: load-based beam allocation starves the robots)."""
+    import pandas as pd
+    d = pd.read_csv(path)
+    u = d[(d.slice == "URLLC") & (d.had_traffic == 1)].set_index("window_start_s")
+    e = d[d.slice == "eMBB"].set_index("window_start_s").reindex(u.index)
+    sat, v = (e.slots_used > SAT_SLOTS).values, (u.sla_violation == 1).values
+    return dict(viol_sat=100 * np.mean(v & sat), viol_clear=100 * np.mean(v & ~sat), sat_pct=100 * np.mean(sat))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dirs", nargs="+")
@@ -51,7 +65,9 @@ def main():
             m = re.match(r"log_(.+)_run(\d+)\.txt", os.path.basename(p))
             if "KPI CSV" not in open(p).read():
                 continue
-            runs.setdefault(m.group(1), {})[int(m.group(2))] = parse(p)
+            r = parse(p)
+            r.update(saturated(p.replace("log_", "kpis_").replace(".txt", ".csv")))
+            runs.setdefault(m.group(1), {})[int(m.group(2))] = r
     sd = a.single_dir or a.dirs[0]
     single = {}
     for p in glob.glob(os.path.join(sd, "log_single_*_run*.txt")):
@@ -66,16 +82,16 @@ def main():
         v = np.array(v, float)
         return f"{np.nanmean(v):.1f} ± {np.nanstd(v):.1f}" if len(v) > 1 else f"{v[0]:.1f}"
 
-    print("| strategy | trigger | seeds | URLLC viol. % | Δ vs single (pp) | by false-alarm switch % | "
+    print("| strategy | trigger | seeds | URLLC viol. % | of which eMBB saturates gNB 1 | other windows | Δ vs single (pp) | by false-alarm switch % | "
           "by true switch % | switches /UE-min (false share) | warned % | eMBB viol. % | mMTC viol. % | "
           "PRB gNB 1 URLLC % | PRB gNB 2 URLLC % |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("|" + "---|" * 15)
     out = {}
     for tag in sorted(runs, key=key):
         R = runs[tag]
         seeds = sorted(R)
         st, tr = tag.split("_")[:2]
-        trig = "–" if st in ("single", "dupall") else tr
+        trig = "–" if st in ("single", "static", "dupall") else tr
         g = lambda k: [R[s].get(k, np.nan) for s in seeds]  # noqa: E731
         win = np.array(g("windows"), float)
         fa = 100 * np.array(g("viol_windows_caused_by_false_alarm_switch"), float) / win
@@ -83,8 +99,8 @@ def main():
         sw_t, sw_f = np.array(g("switches_true")), np.array(g("switches_false"))
         fshare = np.where(sw_t + sw_f > 0, sw_f / np.maximum(sw_t + sw_f, 1), np.nan)
         diff = [R[s]["URLLC_viol"] - single[s] for s in seeds if s in single]
-        print(f"| {st} | {trig} | {len(seeds)} | {ms(g('URLLC_viol'))} | {ms(diff) if diff else '–'} | "
-              f"{ms(fa)} | {ms(tru)} | {np.nanmean(g('per_UE_min')):.2f} ({np.nanmean(fshare) * 100:.0f} %) | "
+        print(f"| {st} | {trig} | {len(seeds)} | {ms(g('URLLC_viol'))} | {ms(g('viol_sat'))} | {ms(g('viol_clear'))} | {ms(diff) if diff else '–'} | "
+              f"{ms(fa)} | {ms(tru)} | {np.nanmean(g('per_UE_min')):.1f}{f' ({np.nanmean(fshare) * 100:.0f} %)' if np.isfinite(fshare).any() else ''} | "
               f"{ms(g('warned_pct'))} | {ms(g('eMBB_viol'))} | {ms(g('mMTC_viol'))} | "
               f"{ms(g('prb1_urllc'))} | {ms(g('prb2_urllc'))} |")
         out[tag] = {s: R[s] for s in seeds}
