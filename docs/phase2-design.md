@@ -492,3 +492,86 @@ Even at 200 ms the gain (0.3 pp) is small next to what the second gNB itself bri
   handover stays unusable, and 0 ms instead of 1 ms on the inter-gNB link leaves DC as it is. A
   5 ms link would by itself use up the whole delay budget and rule out DC switching for every
   trigger alike. None of these changes oracle vs reactive.
+
+## 9. Two use cases where a warning could matter (trace level, 2026-12-26)
+
+### 9.1 Protocol, fixed and committed before any result
+
+**Use case A: gNB 2 sleeps to save energy** and is woken before (or after) a gNB-1 outage.
+**Use case B: a remotely operated delivery robot** (1–2 m/s) is warned before its link is lost.
+No ns-3, no RL, no new training: the frozen 20-scene model (§7.27 of phase1-model.md).
+
+**Base-station power** — 3GPP TR 38.864 V18.1.0 (2023-03), Set 3 = FR2, 100 MHz, 120 kHz SCS:
+
+| state | relative power, Cat 1 / Cat 2 (Table 5.1-3) | total transition time, down + up (Table 5.1-4) | additional transition energy, power × ms (Table 5.1-5) |
+|---|---|---|---|
+| deep sleep | 1 / 1 | 50 ms / 10 s | 1000 / 17000 |
+| light sleep | 25 / 2.1 | 6 ms / 640 ms | 90 / 1088 |
+| micro sleep | 38 / 3 | 0 / 0 | 0 |
+| active DL | 152 / 17.6 | – | – |
+
+The TR notes that these are simplified evaluation values and implementation specific. It gives the
+sum of the down and up transitions; **we assume half for waking up** (sensitivity: all of it).
+Partial-band DL power: the TR's scaling, static part P3, A = 0.4, η = 1. An SSB burst is 64 beams × 4
+symbols (2.29 ms) on 28.8 of 100 MHz: power 103 (Cat 1), 11.4 (Cat 2). A served robot adds 2 full-band DL
+symbols every 2 ms (assumption).
+
+**UE side** — gNB 2 is configured as a *deactivated* secondary cell group (SCG). TS 38.133 V18.15.0
+§8.17.2: T_activation = T_RRC + T_processing + T_search + T_Δ + T_IU + 2 ms, an upper bound for the UE, with
+T_RRC = 16 ms (TS 38.331 V18.12.0 Table 12.1-1, SCG modification), T_processing = 5 ms, T_search = 0 if the FR2
+cell is "known" (reported within 5 s and its SSB still detectable) else 24 × T_rs, T_Δ = T_rs, T_IU up to
+the SSB-to-PRACH association period + 10 ms (20 ms here). SSB period T_rs = 20 ms (assumption). The base
+station wakes in parallel with T_RRC + T_processing; 1 ms between the gNBs (assumption, as in §8.2).
+
+| configuration | gNB 2 while asleep | wake-up time, decision → usable |
+|---|---|---|
+| **A1 (primary)** Cat 1, SSB kept | deep sleep, one SSB burst every 160 ms, cell stays known | 1 + max(25, 21) + 0 + 20 + 20 + 2 = **68 ms** |
+| A2 Cat 1, silent | deep sleep, no SSB, cell unknown | 1 + 25 + 480 + 20 + 20 + 2 = **548 ms** |
+| A3 Cat 2, SSB kept | micro sleep (640 ms does not fit between bursts) | 1 + 21 + 20 + 20 + 2 = **64 ms** |
+| A4 Cat 2, silent | light sleep, no SSB | 1 + 320 + 480 + 20 + 20 + 2 = **843 ms** |
+
+Sensitivity: wake-up time swept over 10–1000 ms; all of the transition for waking up; warnings held
+2 s instead of 200 ms.
+
+**Strategies** (every robot starts on gNB 1; it is delivered if gNB 1 ≥ −5 dB, or if its gNB-2 leg is up
+and gNB 2 ≥ −5 dB):
+- *always on*: gNB 2 awake (SSB every 20 ms), legs active, 10 ms reaction to a measured drop;
+- *sleep + reactive*: measured drop (`obs_drop`) + 10 ms starts the wake-up;
+- *sleep + predictor*: the model's alarm starts it, with the reactive rule as fallback;
+- *sleep + simple rule*: the same with the best non-AI score instead of the model;
+- *sleep + oracle*: starts exactly one wake-up time before each outage, never otherwise.
+gNB 2 sleeps again when no leg has been requested for 200 ms. **This favours reactive**: after an abrupt
+loss the activation command cannot reach the robot over gNB 1, so a robot that starts the
+activation by itself is assumed. Horizon of the model: 200 ms (300 ms for A2 and A4).
+*Others keep gNB 2 awake*: legs stay active and gNB 2 costs its always-on power whatever we do; also
+50 % of the time, as a linear mix.
+
+**Simple rules.** Scores from what the gNB measures (reported serving SNR): low level; fall below the max
+of the last 1 s; below the median of the last 3 s; slope over 50 and 200 ms; std over 500 ms; recent end
+of the robot's own last drop; number of other robots now in a measured drop. The best one is picked on
+the selection scenes (val, val_gen, munich) by outages warned ≥ 70 ms ahead at 1 false alarm per
+robot-minute, then used everywhere.
+
+**Equal false alarms.** An alarm episode = alarms merged over the 200 ms hold, started outside a measured
+drop. It is false if the robot has no outage from its start to 200 ms after its end. For each scene
+group and each model seed, the predictor's and the rule's thresholds are set so that both give the
+same false-alarm rate **on the evaluated runs** (hindsight, for both alike): primary **1 per
+robot-minute**, also 0.5, 2 and 5. Also reported: thresholds fixed on `val` only.
+
+**Scenes.** gNB 2 on the opposite facade, 50 m along the street towards its middle. *Not used for
+model selection*: test_cars, test_seen, etoile (dev). *Used for selection* (reported apart): 5
+generated scenes (val_gen), munich (val_shift). All 8 UEs of a run (1–2 m/s) count as robots; t = 1–59 s.
+test_etoile_final is not used. gNB 2 is traced every 100 ms, only while some robot has lost gNB 1.
+
+**Metrics A**: interruptions (runs of undelivered 10 ms steps) per robot-hour, their duration, violated 100 ms
+robot-windows, gNB-2 energy relative to always on, wake-ups of gNB 2 without any outage per hour.
+**Metrics B**: separate outages (≥ 1 s after the previous one) with ≥ 100 ms of warning; false
+alarms (= unnecessary slowdowns) per robot-minute; time lost. The robot brakes at 1 m/s² (assumption)
+while warned and then returns to 1.5 m/s (also 1 and 2 m/s); also with a minimum stop of 2 s. In B no
+reactive fallback counts: after the loss nobody can warn the robot.
+
+**What counts as winning.** The predictor wins against the best simple rule if, at 1 false alarm per
+robot-minute and configuration A1, its primary metric is better (A: fewer violated windows; B: more
+outages warned ≥ 100 ms ahead), with a 95 % bootstrap interval over runs that excludes 0 on all
+scenes pooled, and the sign is the same on the three scenes not used for selection. The gain over
+*sleep + reactive* is reported the same way.
