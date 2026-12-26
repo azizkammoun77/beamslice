@@ -61,8 +61,8 @@ def stage1():
                 v = [x["URLLC_viol"] for x in S[key].values()]
                 c = COL["-"] if st in ("single", "static", "dupall") else COL[tr]
                 ax.barh(y, np.mean(v), height=0.62, color=c, alpha=0.92, zorder=2)
-                ax.scatter(v, [y] * len(v), s=22, color="white", edgecolor=INK, linewidth=0.9, zorder=3)
-                ax.text(max(v) + 1.0, y, f"{np.mean(v):.1f}", va="center", fontsize=8.5, color=INK)
+                ax.scatter(v, [y] * len(v), s=22, color="white", edgecolor=INK, linewidth=0.9, zorder=3, clip_on=False)
+                ax.text(40, y, f"{np.mean(v):.1f}", va="center", ha="right", fontsize=9, color=INK)
             y += 1
         ax.set_yticks([t[0] for t in ticks], [t[1] for t in ticks])
         ax.tick_params(axis="y", length=0)
@@ -70,7 +70,9 @@ def stage1():
         ax.set_axisbelow(True)
         ax.set_title(title)
         ax.set_xlabel("URLLC windows violating the SLA (%)")
-        ax.set_xlim(0, None)
+        ax.set_xlim(0, 36)
+        ax.set_xticks(range(0, 36, 5))
+        ax.text(40, -0.85, "mean", ha="right", va="center", fontsize=8.5, color=INK2)
     axs[0][0].invert_yaxis()
     fig.text(0.01, -0.03, "Bars: mean of 3 seeds; dots: each seed. gNB 2 at 50 m along the street, 10 s window.",
              fontsize=8.5, color=INK2)

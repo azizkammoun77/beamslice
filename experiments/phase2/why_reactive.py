@@ -23,10 +23,47 @@ import data as D  # noqa: E402
 OUT = os.path.join(HERE, "..", "results", "phase2", "2gnb", "estimates")
 
 
+def predictor_leads(thr, pos="opp_x50", quiet_ms=1000):
+    """Warning time before each separate outage (the first deep fade after >= quiet_ms with the
+    link up), when the warning must come BEFORE the loss (e.g. the application has to be told):
+    lead = how long the warning (alarm held 200 ms, no reactive fallback) has been on at the loss."""
+    import estimate_full as EF
+    ues = EF.load(pos)
+    q, H = quiet_ms // 10, 20
+    ev = []
+    for i, x in enumerate(ues):
+        low = x["s1"] < thr
+        ev += [(i, f) for f in np.flatnonzero(np.diff(low.astype(int)) == 1) + 1
+               if f >= 100 and not low[max(0, f - q):f].any()]
+    print(f"separate outages (>= {quiet_ms} ms after the previous one): {len(ev)}")
+
+    def lead(on, f):
+        n = 0
+        while f - 1 - n >= 0 and on[f - 1 - n]:
+            n += 1
+        return 10 * n
+    held = lambda a: np.convolve(a, np.ones(H + 1), "full")[:len(a)] > 0  # noqa: E731
+    out = {"reactive": [[lead(held(ues[i]["obs"]), f) for i, f in ev]]}
+    out["predictor"] = [[lead(held(ues[i]["warnp"][s]), f) for i, f in ev] for s in (0, 1, 2)]
+    out["predictor or observed drop (deployed rule)"] = [
+        [lead(held(np.maximum(ues[i]["warnp"][s], ues[i]["obs"])), f) for i, f in ev] for s in (0, 1, 2)]
+    abrupt = np.array(out["reactive"][0]) == 0
+    v = np.array(out["predictor"])[:, abrupt]
+    print(f"  abrupt outages (no observed drop before): {abrupt.sum()}; predictor warned before "
+          + ", ".join(f"{(x >= 10).sum()}" for x in v) + " of them (seeds 0-2), median lead of those "
+          f"{np.median(v[v >= 10]):.0f} ms")
+    for k, v in out.items():
+        v = np.array(v)
+        print(f"  {k}: warned >= 10 / 50 / 100 / 200 ms before the loss: "
+              + " / ".join(f"{100 * (v >= m).mean():.0f} %" for m in (10, 50, 100, 200)))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--thr", type=float, default=-5.0)
     ap.add_argument("--detect-ms", type=int, default=10)
+    ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
     sp = D.load_split("test_cars")
     rows, n_drop, n_deep_drop, late = [], 0, 0, []
@@ -60,8 +97,10 @@ def main():
     print("observed flag -> outage lead [ms]:", sorted(lead.tolist()))
     print(f"lead > {a.detect_ms} ms (reactive in time): {np.mean(lead > a.detect_ms) * 100:.0f} %, "
           f"median {np.median(lead):.0f} ms")
-    for r in rows:
-        print(r)
+    predictor_leads(a.thr)
+    if a.verbose:
+        for r in rows:
+            print(r)
     os.makedirs(OUT, exist_ok=True)
     json.dump(dict(n_drop=n_drop, n_deep_drop=n_deep_drop, fades=rows), open(os.path.join(OUT, "why_reactive.json"), "w"))
 

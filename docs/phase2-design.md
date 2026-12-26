@@ -327,3 +327,69 @@ The go/no-go runs at both opposite positions: `opp_x50` with the full set of str
 - **Resource cost**: PRB-slot equivalents per gNB and slice = TB bits / spectral efficiency of
   the MCS (the AMC's MCS table) / 168 RE, as a % of the carrier's PRB-slots (66 PRBs at
   100 MHz, μ = 3). DMRS/control overhead ignored (same for every strategy).
+
+### 8.3 Results (2026-12-26)
+
+**Trace-level estimate, full runs** (`estimate_full.py`: test_cars runs 0 + 1, 16 UEs × 59 s,
+26 deep fades of gNB 1; a 100 ms UE-window is violated if any 10 ms step of it is lost), `opp_x50`:
+
+| strategy | static (median SNR) | reactive | oracle | real predictor | time duplicating |
+|---|---|---|---|---|---|
+| one gNB | 2.54 % | | | | |
+| static association | 1.29 % (near-side rule: 0.00 %, §8.1) | | | | |
+| DC switching | | 0.18 % | 0.07 % | 0.07 ± 0.01 % | – |
+| DC selective duplication | | 0.18 % | 0.07 % | 0.07 ± 0.01 % | 7.8 / 7.5 / 8.9 % |
+| handover, 50 ms | | 1.85 % | 1.32 % | 2.19 ± 0.04 % | – |
+| always-on duplication | | | 0.00 % | | 100 % |
+
+**Oracle vs reactive: 0.11 pp.** (The oracle's remaining 0.07 % is one labelling artefact: a
+0.6 s stretch where the drop label ends while the link is still down.)
+
+**ns-3 stage 1, `opp_x50`** (10 s window, 6 robots, 3 seeds, mean ± std; 36 runs):
+
+| strategy | trigger | URLLC viol. % | … while eMBB saturates gNB 1 | … other windows | caused by switches % (true / false alarm) | switches /UE-min | URLLC PRB % gNB 1 / gNB 2 |
+|---|---|---|---|---|---|---|---|
+| gNB 1 only | – | 29.9 ± 4.2 | 8.7 | 21.2 ± 0.5 | – | – | 1.9 / 0 |
+| static (median SNR) | – | 4.9 ± 5.5 | 4.5 | 0.3 ± 0.5 | – | – | 0.6 / 0.6 |
+| handover 50 ms | reactive | 19.8 ± 4.4 | 5.9 | 13.9 ± 0.5 | 10.8 / 2.1 | 11.3 | 0.9 / 0.3 |
+| | oracle | 18.8 ± 3.1 | 7.3 | 11.5 ± 0.0 | 12.2 / 0 | 12.4 | 0.9 / 0.3 |
+| | predictor | 28.8 ± 1.8 | 8.3 | 20.5 ± 1.0 | 15.3 / 6.9 | 21.3 | 0.9 / 0.3 |
+| DC switching | reactive | 7.3 ± 4.4 | 5.9 | **1.4 ± 0.5** | 0 / 0 | 11.3 | 0.9 / 0.3 |
+| | oracle | 6.6 ± 4.4 | 6.2 | **0.3 ± 0.5** | 0 / 0 | 12.4 | 0.9 / 0.2 |
+| | predictor | 6.6 ± 5.1 | 6.2 | **0.3 ± 0.5** | 0 / 0 | 24.1 | 0.9 / 0.2 |
+| DC selective duplication | reactive | 9.4 ± 5.9 | 7.6 | 1.7 ± 0.5 | 0 / 0 | – | 1.9 / 0.3 |
+| | oracle | 9.4 ± 5.9 | 7.6 | 1.7 ± 0.5 | 0 / 0 | – | 1.9 / 0.2 |
+| | predictor | 8.3 ± 5.9 | 7.6 | 0.7 ± 0.5 | 0 / 0 | – | 1.9 / 0.2 |
+| DC always-on duplication | – | **0.0 ± 0.0** | 0 | 0 | – | – | 1.9 / 1.3 |
+
+eMBB violations are 14.6 % and mMTC 0.0 % in **every** case: URLLC is ≈ 5 Mb/s of the cell,
+so moving it changes nothing for the others. Warned share of URLLC UE-time: reactive 18.5 %, oracle
+17.7 %, predictor 17.2 ± 0.4 %.
+
+**ns-3 stage 1, `opp_x0`** (trimmed set, 15 runs):
+
+| strategy | URLLC viol. % | … while eMBB saturates gNB 1 | … other windows | URLLC PRB % gNB 1 / gNB 2 |
+|---|---|---|---|---|
+| gNB 1 only | 29.9 ± 4.2 | 8.7 | 21.2 ± 0.5 | 1.9 / 0 |
+| static (median SNR) | 4.2 ± 5.9 | 3.8 | 0.3 ± 0.5 | 0.4 / 0.9 |
+| handover 50 ms, oracle | 18.8 ± 3.1 | 7.3 | 11.5 ± 0.0 | 0.9 / 0.3 |
+| DC switching, oracle | 6.6 ± 4.4 | 6.2 | 0.3 ± 0.5 | 0.9 / 0.2 |
+| DC always-on duplication | **0.0 ± 0.0** | 0 | 0 | 1.9 / 1.3 |
+
+Same numbers as `opp_x50` wherever the strategy is shared, except static: gNB 2 is never the
+weak link in this window.
+
+**Reading the table.**
+- **The remaining 5–9 % is not blockage of the robots.** At sim 2.6–3.9 s eMBB user 0 is fully
+  blocked, its queue fills, and the default load-based beam allocation gives its beam almost
+  all slots of gNB 1 (§7.4, correction). One or more robots with a perfect link (≥ 27 dB) then
+  wait ~100 ms. Which robots starve depends on the seed, hence the large ± values. No warning
+  about a robot's own link can help; a path that avoids gNB 1 does.
+- **Outside those windows** reactive DC switching loses exactly one window of 96 more than oracle
+  and predictor, in every seed: the one abrupt fade in the window (sim 0.37 s).
+- **Handover does not pay**: each switch is itself a violation. The predictor's false alarms cost
+  6.9 pp, and with twice the switches it ends level with a single gNB (28.8 vs 29.9 %).
+- With DC, false alarms cost nothing measurable: 37 % of the predictor's switches are false and
+  no violation is attributed to them.
+
+![ns-3 URLLC violations per strategy](figures/phase2_2gnb_stage1.png)
