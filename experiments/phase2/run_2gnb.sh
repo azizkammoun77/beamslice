@@ -53,6 +53,6 @@ printf '%s\n' "${jobs[@]}" | xargs -P 2 -L 1 bash -c '
   args="--traceFile='"$TR"'/test_cars_2gnb_'"$POS"'_seed$((s-1)).csv --traceOffsetMs=2000 --offsetFile='"$CAL"'/offsets_run${s}.csv"
   [ "$mode" = calib ] && args=""
   nice '"$BIN"' --simTime=10000ms --sensorSpanM=100 --RngRun=$s --simTag=$tag --outDir='"$OUT"' \
-    $args --strategy=$st --staticG2='"${STATIC_G2:-}"' --trigger=$tr --hoMs=$ho --xnMs=$xn --warnMs=200 --holdMs=200 \
+    $args --strategy=$st '"${STATIC_G2:+--staticG2=$STATIC_G2}"' --trigger=$tr --hoMs=$ho --xnMs=$xn --warnMs=200 --holdMs=200 \
     > $log 2>&1
   echo "done $tag seed $s rc $?"'

@@ -14,7 +14,7 @@ import re
 
 import numpy as np
 
-ORDER = ["single", "ho", "dcswitch", "dupsel", "dupall"]
+ORDER = ["single", "static", "ho", "dcswitch", "dupsel", "dupall"]
 TRIG = {"oracle": 1, "reactive": 0, "predictor": 2}
 
 
